@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wholesale AI Partners</title>
+<style>
+:root{--purple:#2B124C;--purple2:#452078;--accent:#8B5CF6;--bg:#fff;--ink:#171717;--muted:#6b6b6b;--line:#e5e5e5;--bubble:#f4f4f4}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--ink);background:var(--bg);height:100vh;display:flex;overflow:hidden}
+aside{width:260px;background:#171717;color:#ececec;display:flex;flex-direction:column;padding:12px;flex-shrink:0}
+aside h1{font-size:15px;margin:8px 4px 16px;color:#fff}
+aside h1 span{color:var(--accent)}
+.side-btn{display:block;width:100%;text-align:left;background:transparent;border:1px solid #333;color:#ececec;padding:9px 12px;border-radius:8px;cursor:pointer;margin-bottom:6px;font-size:14px}
+.side-btn:hover{background:#262626}
+.side-btn.active{background:var(--purple2)}
+.side-label{font-size:11px;text-transform:uppercase;color:#999;margin:14px 4px 6px;letter-spacing:.06em}
+.chat-item{padding:7px 12px;border-radius:8px;cursor:pointer;font-size:13px;color:#ccc}
+.chat-item:hover{background:#262626}
+.profile{margin-top:auto;border-top:1px solid #333;padding-top:10px;font-size:13px}
+.profile button{background:transparent;border:0;color:#ececec;cursor:pointer;font-size:13px}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+header{height:52px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 16px}
+header b{font-size:15px}
+header button{border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 12px;cursor:pointer}
+#activeConn{font-size:12px;color:#2e7d32;padding:4px 10px;background:#e8f5e9;border-radius:20px;display:none}
+#view{flex:1;overflow-y:auto;padding:24px;display:flex;flex-direction:column}
+.center{max-width:760px;width:100%;margin:auto;text-align:center}
+.center h2{font-size:28px;font-weight:600;margin-bottom:24px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:16px}
+.chip{border:1px solid var(--line);border-radius:20px;padding:8px 14px;background:#fff;cursor:pointer;font-size:13px}
+.chip:hover{border-color:var(--accent)}
+.msg{max-width:760px;width:100%;margin:0 auto 16px;white-space:pre-wrap;line-height:1.55;font-size:15px}
+.msg.user{background:var(--bubble);border-radius:16px;padding:12px 16px;margin-left:auto;width:fit-content;max-width:85%}
+.msg.assistant{padding:4px 0}
+.msg .actions{margin-top:8px;display:flex;gap:8px}
+.msg .actions button{border:1px solid var(--accent);background:#fff;color:var(--purple);border-radius:8px;padding:6px 12px;cursor:pointer}
+#composer{border-top:1px solid var(--line);padding:14px 16px 8px}
+.composer-box{max-width:760px;margin:0 auto;border:1px solid #ccc;border-radius:24px;display:flex;align-items:center;padding:6px 8px 6px 14px;gap:8px}
+.composer-box input{flex:1;border:0;outline:0;font-size:15px;padding:8px 0}
+.composer-box button{border:0;background:transparent;font-size:18px;cursor:pointer}
+#sendBtn{background:var(--purple);color:#fff;border-radius:50%;width:34px;height:34px;font-size:16px}
+#limitLine{text-align:center;font-size:12px;color:var(--muted);margin-top:8px}
+#honest{text-align:center;font-size:12px;color:var(--muted);padding-bottom:10px}
+table{border-collapse:collapse;width:100%;max-width:900px;margin:0 auto;font-size:14px}
+td,th{border:1px solid var(--line);padding:8px;text-align:left}
+th{background:#f7f7f7}
+.card{border:1px solid var(--line);border-radius:12px;padding:14px;margin:0 auto 12px;max-width:900px;width:100%}
+.card b{font-size:15px}
+.card p{color:var(--muted);font-size:13px;margin:4px 0 10px}
+.card button{border:1px solid var(--accent);background:#fff;color:var(--purple);border-radius:8px;padding:7px 14px;cursor:pointer;margin-right:6px}
+.badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:12px;background:#eee}
+.badge.hot{background:#fde8e8}.badge.warm{background:#fef3c7}.badge.cold{background:#e0e7ff}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.4);display:none;align-items:center;justify-content:center}
+.modal.open{display:flex}
+.modal-box{background:#fff;border-radius:16px;width:640px;max-width:92vw;max-height:85vh;overflow:auto;padding:24px}
+.modal-box h3{margin-bottom:12px}
+.modal-box label{display:block;font-size:13px;margin:12px 0 4px}
+.modal-box input,.modal-box select{width:100%;padding:9px;border:1px solid #ccc;border-radius:8px;font-size:14px}
+.modal-box .close{float:right;border:0;background:transparent;font-size:20px;cursor:pointer}
+@media(max-width:700px){aside{display:none}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>Wholesale <span>AI Partners</span></h1>
+  <button class="side-btn" onclick="newChat()">+ New chat</button>
+  <button class="side-btn" onclick="showView('search')">Search chats</button>
+  <button class="side-btn" onclick="showView('library')">Library</button>
+  <div class="side-label">Recent</div>
+  <div id="recents"></div>
+  <div class="side-label">Work</div>
+  <button class="side-btn" onclick="showView('pipeline')">Pipeline</button>
+  <button class="side-btn" onclick="showView('leads')">Leads</button>
+  <button class="side-btn" onclick="showView('followups')">Follow-ups</button>
+  <button class="side-btn" onclick="showView('appointments')">Appointments</button>
+  <button class="side-btn" onclick="showView('connectors')">Connect Accounts</button>
+  <button class="side-btn" onclick="showView('keys')">API Keys</button>
+  <button class="side-btn" onclick="showView('upgrade')">Upgrade</button>
+  <div class="profile"><button onclick="openSettings()">⚙ Settings</button><br><span style="color:#999">Demo user · wholesaler</span></div>
+</aside>
+<main>
+  <header><b>Wholesale AI Partners ▾</b><span id="activeConn"></span><button onclick="showView('upgrade')">Share</button></header>
+  <div id="view"></div>
+  <div id="composer">
+    <div class="composer-box">
+      <button title="Attach" onclick="alert('Attach a lead list, contract, or photos (demo).')">+</button>
+      <input id="input" placeholder="Ask anything" onkeydown="if(event.key==='Enter')sendChat()">
+      <button title="Voice" onclick="alert('Voice: dictation first. Say your message, then review it before sending (demo).')">🎙</button>
+      <button id="sendBtn" onclick="sendChat()">↑</button>
+    </div>
+    <div id="limitLine"></div>
+  </div>
+  <div id="honest">AI can make mistakes, double-check.</div>
+</main>
+
+<div class="modal" id="settingsModal"><div class="modal-box">
+  <button class="close" onclick="closeSettings()">×</button>
+  <h3>Settings</h3>
+  <p style="color:#666;font-size:13px">Simple settings, in plain words. What is this, why use it, what happens next.</p>
+  <label>Your name</label><input value="Demo Wholesaler">
+  <label>Business name</label><input value="Wholesale AI Partners demo">
+  <label>Market / city</label><input value="Houston, TX">
+  <label>Reply style</label><select><option>Professional</option><option>Friendly</option><option>Concise</option><option>Direct</option></select>
+  <label>Language</label><select><option>English (US) — more languages later</option></select>
+  <label><input type="checkbox" checked> Remember details from my chats</label>
+  <label><input type="checkbox"> Use my chats to improve the model (off by default)</label>
+  <div id="settingsUsage" style="margin-top:16px;font-size:14px"></div>
+  <p style="margin-top:16px"><button onclick="closeSettings();showView('upgrade')" style="border:1px solid #8B5CF6;background:#fff;color:#2B124C;border-radius:8px;padding:8px 14px;cursor:pointer">Usage and Billing</button></p>
+</div></div>
+
+<script>
+let conv = 'main';
+let plan = {plan:'trial', days_left:3, usage:{replies:0,outreach:0,appointments:0}};
+async function api(path, opts={}){ const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts}); const t = await r.json().catch(()=>({})); if(!r.ok && !t.reply) throw new Error(t.detail || t.message || 'Request failed'); return t; }
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+async function refreshPlan(){ plan = await api('/api/plan'); const l=document.getElementById('limitLine'); if(plan.plan==='trial') l.textContent=`Trial: ${plan.days_left} day(s) left, unlimited. No card needed.`; else if(plan.plan==='pro') l.textContent='Pro: $29/month, unlimited.'; else l.textContent=`Free plan: ${plan.usage.replies} of 3 replies, ${plan.usage.outreach} of 2 outreach used today. Resets tomorrow. Upgrade to $29/month for unlimited.`; const su=document.getElementById('settingsUsage'); if(su) su.innerHTML=`<b>Plan:</b> ${plan.plan} &nbsp; <b>Usage today:</b> ${plan.usage.replies} replies, ${plan.usage.outreach} outreach, ${plan.usage.appointments} appointments.`; }
+function chatHTML(){ return `<div class="center"><h2>What can I help with?</h2><p style="color:#666">Your AI replies to every seller lead, in minutes.</p><div class="chips"><button class="chip" onclick="ask('Qualify a seller')">Qualify a seller</button><button class="chip" onclick="ask('Draft a follow-up')">Draft a follow-up</button><button class="chip" onclick="ask('Book an appointment')">Book an appointment</button><button class="chip" onclick="ask('Show my hot leads')">Show my hot leads</button></div></div>`; }
+async function loadChat(){ const v=document.getElementById('view'); const msgs=await api('/api/chat/'+conv); if(!msgs.length){ v.innerHTML=chatHTML(); return; } v.innerHTML=msgs.map(m=>`<div class="msg ${m.role}">${esc(m.text)}</div>`).join(''); v.scrollTop=v.scrollHeight; }
+function ask(t){ document.getElementById('input').value=t; sendChat(); }
+async function sendChat(){ const inp=document.getElementById('input'); const text=inp.value.trim(); if(!text) return; inp.value=''; const v=document.getElementById('view'); if(!v.querySelector('.msg')) v.innerHTML=''; v.innerHTML+=`<div class="msg user">${esc(text)}</div><div class="msg assistant" id="thinking">Qualifying this lead...</div>`; v.scrollTop=v.scrollHeight; try{ const r=await api('/api/chat',{method:'POST',body:JSON.stringify({text,conversation:conv})}); document.getElementById('thinking').outerHTML=`<div class="msg assistant">${esc(r.reply)}${r.actions?`<div class="actions">${r.actions.map(a=>`<button onclick="alert('Demo: ${esc(a.label)}')">${esc(a.label)}</button>`).join('')}</div>`:''}</div>`; }catch(e){ document.getElementById('thinking').outerHTML=`<div class="msg assistant">${esc(e.message)} <button onclick="loadChat()">Retry</button></div>`; } v.scrollTop=v.scrollHeight; refreshPlan(); addRecent(text); }
+function addRecent(t){ const r=document.getElementById('recents'); const d=document.createElement('div'); d.className='chat-item'; d.textContent=t.slice(0,32); d.onclick=()=>{conv='main';loadChat();}; r.prepend(d); }
+function newChat(){ conv='main-'+Date.now(); loadChat(); }
+function openSettings(){ document.getElementById('settingsModal').classList.add('open'); refreshPlan(); }
+function closeSettings(){ document.getElementById('settingsModal').classList.remove('open'); }
+async function showView(name){
+  const v=document.getElementById('view');
+  if(name==='search'){ v.innerHTML='<div class="center"><h2>Search chats</h2><p style="color:#666">Type a seller name or a word from a chat. (Demo: search is not wired yet.)</p></div>'; return; }
+  if(name==='library'){ const kb=await api('/api/kb'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Library — Knowledge Base</h2>'+kb.map(k=>`<div class="card"><b>${esc(k.title)}</b><p>${esc(k.file)}</p></div>`).join('')+'</div>'; return; }
+  if(name==='pipeline'){ const p=await api('/api/pipeline'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Pipeline — your leads, sorted Hot, Warm, Cold</h2>'+Object.entries(p).map(([s,ls])=>`<h3 style="margin:12px 0 6px">${esc(s)} (${ls.length})</h3>`+ls.map(l=>`<div class="card"><b>${esc(l.name)}</b> — ${esc(l.property)}, ${esc(l.city)} <span class="badge ${String(l.tier||'').toLowerCase()}">${esc(l.tier||'Not scored')}</span><p>${esc(l.motivation||'')}</p><button onclick="qualify(${l.id})">Qualify</button><button onclick="genFollowups(${l.id})">Make follow-ups</button></div>`).join('')).join('')+'</div>'; return; }
+  if(name==='leads'){ const ls=await api('/api/leads'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Leads</h2><table><tr><th>Name</th><th>Property</th><th>Score</th><th>Stage</th><th>Sample</th></tr>'+ls.map(l=>`<tr><td>${esc(l.name)}</td><td>${esc(l.property)}, ${esc(l.city)}</td><td>${l.score??'—'} ${esc(l.tier||'')}</td><td>${esc(l.stage)}</td><td>${l.sample?'SAMPLE':''}</td></tr>`).join('')+'</table></div>'; return; }
+  if(name==='followups'){ const fs=await api('/api/followups'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Follow-ups — Day 3 / 7 / 14</h2>'+(fs.length?fs.map(f=>`<div class="card"><b>Day ${f.day} — ${esc(f.lead_name)}</b> <span class="badge">${esc(f.status)}</span><p>${esc(f.text)}</p><button onclick="sendFollowup(${f.id})">Approve and send</button></div>`).join(''):'<p style="color:#666">No follow-ups yet. Open Pipeline, pick a lead, and tap "Make follow-ups".</p>')+'</div>'; return; }
+  if(name==='appointments'){ const a=await api('/api/appointments'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Appointments</h2>'+(a.length?a.map(x=>`<div class="card"><b>${esc(x.lead_name)}</b><p>${esc(x.start)} — ${esc(x.mode)} — ${esc(x.status)}</p></div>`).join(''):'<p style="color:#666">No appointments yet. In chat, say "Book an appointment", or book one here after you pick a lead and a time.</p><p style="color:#666">Demo booking: POST /api/appointments with lead_id and an ISO start time.</p>')+'</div>'; return; }
+  if(name==='connectors'){ const cs=await api('/api/connectors'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Connect Accounts — plugins</h2><p style="color:#666;margin-bottom:12px">Install a connector, connect it, and you go straight to chat. One failing connector never breaks the chat.</p>'+cs.map(c=>`<div class="card"><b>${esc(c.name)}</b> <span class="badge">${esc(c.status)}</span><p>${esc(c.purpose)} · ${esc(c.auth)} · ${esc(c.scopes.join(', '))}</p>${c.limited_note?`<p style="color:#b45309">${esc(c.limited_note)}</p>`:''}<button onclick="connectConn('${c.id}')">${c.status==='connected'?'Reconnect':'Connect'}</button><button onclick="disconnectConn('${c.id}')">Disconnect</button></div>`).join('')+'</div>'; return; }
+  if(name==='keys'){ const ks=await api('/api/keys'); v.innerHTML='<div style="max-width:900px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">API Keys</h2><p style="color:#666">Your keys are stored encrypted on our server. We never show the full key again after you save it, and the chat agent can never see it.</p><p><button onclick="createKey()" style="border:1px solid #8B5CF6;background:#fff;color:#2B124C;border-radius:8px;padding:8px 14px;cursor:pointer">+ Create key</button></p>'+ks.map(k=>`<div class="card"><b>${esc(k.name)}</b> — ${esc(k.provider)} <span class="badge">${esc(k.status)}</span><p>${esc(k.prefix)}........${esc(k.last4)} · created ${esc(k.created||'')}</p><button onclick="revokeKey(${k.id})">Revoke</button></div>`).join('')+'</div>'; return; }
+  if(name==='upgrade'){ v.innerHTML=`<div style="max-width:640px;width:100%;margin:0 auto"><h2 style="margin-bottom:12px">Upgrade to Pro — $29/month</h2><p>One booked appointment that becomes a deal pays for years. One assignment fee is typically thousands; this is $29 a month.</p><ul style="margin:12px 0 12px 20px;line-height:1.8"><li>Unlimited replies, outreach, and appointments</li><li>All accounts connected</li><li>Cancel anytime</li></ul><button onclick="upgrade()" style="background:#2B124C;color:#fff;border:0;border-radius:10px;padding:12px 22px;cursor:pointer;font-size:15px">Upgrade to Pro — $29/month</button> <button onclick="loadChat()" style="border:1px solid #ccc;background:#fff;border-radius:10px;padding:12px 18px;cursor:pointer">Continue free</button><p id="upgMsg" style="margin-top:12px;color:#666"></p></div>`; return; }
+  loadChat();
+}
+async function qualify(id){ const r=await api('/api/leads/'+id+'/qualify',{method:'POST'}); alert(`${r.tier} — ${r.score}/100. ${r.reason}`); showView('pipeline'); }
+async function genFollowups(id){ await api('/api/followups/generate/'+id,{method:'POST'}); showView('followups'); }
+async function sendFollowup(id){ const r=await api('/api/followups/send',{method:'POST',body:JSON.stringify({followup_id:id,approve:true})}); alert(r.note||r.message||'Sent'); showView('followups'); refreshPlan(); }
+async function connectConn(id){ const acc=prompt('Account / email for '+id+' (demo, any value):','demo@example.com'); if(acc===null) return; const r=await api('/api/connectors/'+id+'/connect',{method:'POST',body:JSON.stringify({account:acc})}); const el=document.getElementById('activeConn'); el.style.display='inline'; el.textContent='● '+id+' connected: '+acc; alert(r.message+' Taking you to the chat.'); conv='main'; loadChat(); }
+async function disconnectConn(id){ await api('/api/connectors/'+id+'/disconnect',{method:'POST'}); document.getElementById('activeConn').style.display='none'; showView('connectors'); }
+async function createKey(){ const name=prompt('Key name:','Mistral Prod'); if(!name) return; const r=await api('/api/keys',{method:'POST',body:JSON.stringify({name,provider:'openai'})}); alert('Your key (shown once only):\n'+r.secret+'\n\nCopy it now. It will never be shown again.'); showView('keys'); }
+async function revokeKey(id){ await api('/api/keys/'+id+'/revoke',{method:'POST'}); showView('keys'); }
+async function upgrade(){ const r=await api('/api/upgrade',{method:'POST'}); document.getElementById('upgMsg').textContent=r.note+' Plan is now Pro (demo).'; refreshPlan(); }
+refreshPlan(); loadChat();
+</script>
+</body>
+</html>
