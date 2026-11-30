@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+data.db
+*.pyc
+.env
+.token_key
+app/.token_key
