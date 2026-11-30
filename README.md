@@ -213,8 +213,10 @@ and the callback rejects a consent given with a different Google account.
   or a free plan forever: **5 agent replies / day, 2 outreach / day,
   0 appointments / day**, 2–3 accounts. Limits are enforced server-side
   per user (402 paywall at the limit, with remaining usage and reset
-  time). Upgrade is a **demo checkout only**: no real money, plan does
-  not change. Paystack is the intended live provider, not connected.
+  time). Real billing is Paystack, USD **$27.00 = 2700 cents**, currency
+  `"USD"` (NOT NGN 27,000 and NOT NGN 2,700,000). See "Paystack
+  subscription (v2.3)" below. The old `POST /api/upgrade` demo checkout
+  still exists and still takes no money and changes no plan.
 - **API keys.** Create a key and it is shown once, with a copy warning.
   Only a SHA-256 hash plus prefix and last 4 are stored. Revoke is instant.
 
@@ -248,7 +250,13 @@ see `app/gmail.py`), `WAP_GOOGLE_REDIRECT_URI` (Gmail callback, default
 `http://127.0.0.1:8000/api/integrations/gmail/callback`),
 `WAP_TOKEN_SECRET` (key for stored Gmail tokens; otherwise a local
 `app/.token_key` file is generated), `WAP_GMAIL_TEST_TRANSPORT=1`
-(test-only fake Gmail transport, for the test suite only).
+(test-only fake Gmail transport, for the test suite only),
+`WAP_PAYSTACK_SECRET_KEY` / `WAP_PAYSTACK_PLAN_CODE` /
+`WAP_PAYSTACK_WEBHOOK_SECRET` / `WAP_PUBLIC_URL` (Paystack, see below),
+`WAP_PAYSTACK_CURRENCY` (must be `"USD"`) and `WAP_PAYSTACK_AMOUNT_MINOR`
+(must be `2700`), `WAP_PAYSTACK_TEST_TRANSPORT=1` (test-only fake
+Paystack transport, for the test suite only, also requires
+`WAP_ALLOW_TEST_ACTIVATE=1`).
 
 ## Tests
 
@@ -257,12 +265,14 @@ python3 test_api.py
 ```
 
 Starts the real server on port 8001 with a fresh database and runs
-207 checks over HTTP: auth and isolation, the six sample scores,
+241 checks over HTTP: auth and isolation, the six sample scores,
 qualification consistency, manual-score protection, chat and KB
 citations, follow-up duplicate/opt-out/scheduler behaviour,
 appointment double-booking/reschedule/cancel, the 24 integrations,
-free-plan limits (5/2/0), demo upgrade, and persistence after a
-server restart. Last run: **207 passed, 0 failed** (2026-11-30, v2.2 Gmail phase).
+free-plan limits (5/2/0), demo upgrade, Paystack subscription
+(initialize / callback / webhook signature / idempotency / cancel,
+test transport only), and persistence after a
+server restart. Last run: **241 passed, 0 failed** (2026-11-30, v2.3 Paystack phase).
 A v1 database was also migrated by hand and verified: old leads,
 messages and usage counts survive under a non-login legacy user.
 
@@ -285,6 +295,7 @@ messages and usage counts survive under a non-login legacy user.
 | `GET /api/integrations`, `GET /api/integrations/{id}/setup-info`, `POST /api/integrations/{id}/connect` (501 until set up), `/disconnect` | 24-connector framework |
 | `GET /api/keys`, `POST /api/keys`, `POST /api/keys/{id}/revoke` | API keys, show-once |
 | `POST /api/upgrade` | Demo checkout only, no real money, plan unchanged |
+| `POST /api/subscription/paystack/initialize`, `GET /api/subscription/paystack/callback?reference=...`, `POST /api/subscription/paystack/webhook`, `GET /api/subscription/status`, `POST /api/subscription/paystack/cancel`, `GET /api/integrations/paystack/setup-info` | Paystack $27/month (USD 2700 cents). Pro only after a verified transaction or a signed, re-verified webhook; never from a frontend success message |
 
 Try it with curl (server running, after registering):
 
@@ -301,8 +312,10 @@ curl -X POST http://127.0.0.1:8000/api/chat -H "Authorization: Bearer $TOKEN" \
 
 ## Demo limits, stated honestly
 
-- No real money: Upgrade is a demo checkout. Paystack is the intended
-  live provider and is not connected.
+- No real money yet: `POST /api/upgrade` is a demo checkout. The real
+  Paystack flow is implemented in code (v2.3, see below) but **no live
+  Paystack account, no live key, and no real payment have been verified**:
+  the test suite uses a clearly labelled test transport only.
 - No live provider OAuth: every connector is `not_connected`. Real OAuth
   needs app credentials and App Review / Business Verification per platform.
 - No real AI model: the assistant is a deterministic rule-based engine.
@@ -317,6 +330,56 @@ When Gmail is not connected, follow-up "send" is recorded as
 - Single-server SQLite. For many wholesalers, move to Postgres with the
   same per-user schema, plus a real job queue for follow-ups.
 
+## Paystack subscription (v2.3)
+
+**Price, fixed:** USD **$27.00 per month = 2700 cents**, currency `"USD"`.
+This is NOT NGN 27,000 and NOT NGN 2,700,000. Paystack's API takes the
+amount in the smallest unit of the currency, so USD $27.00 is 2700. The
+server decides the amount and currency on every call; the frontend never
+sends a price, and the env vars `WAP_PAYSTACK_CURRENCY` (must be `"USD"`)
+and `WAP_PAYSTACK_AMOUNT_MINOR` (must be `2700`) refuse any other value.
+
+**Flow:** Upgrade page -> `POST /api/subscription/paystack/initialize`
+returns a Paystack `authorization_url` and a reference (`wap-<user_id>-<random>`)
+and stores a pending payment. The user pays on Paystack's checkout page.
+Paystack redirects to `GET /api/subscription/paystack/callback?reference=...`,
+which verifies the transaction with Paystack's API and only then activates
+Pro, after checking status `success`, amount `2700`, currency `USD`, and
+that the customer email matches the logged-in account. Any mismatch returns
+402 and the plan does not change. Paystack webhooks go to
+`POST /api/subscription/paystack/webhook`: the signature is verified first
+(new `Paystack-Signature` `t=...,v1=...` HMAC-SHA512, 300 s tolerance, or
+the deprecated `x-paystack-signature`), 401 if invalid, then
+`charge.success` is re-verified with the API before any plan change.
+Processing is idempotent by payment reference (UNIQUE), so a duplicate
+webhook delivery never creates a second payment. `subscription.disable`
+downgrades the plan to free (only if that subscription was the active one);
+a failed payment is recorded but never downgrades an active paid period;
+`subscription.not_renew` marks the subscription non-renewing. The demo
+`POST /api/upgrade` endpoint never grants Pro.
+
+**What the owner must do (no secrets in chat or in the repo):**
+1. In the Paystack dashboard, create a plan: name `Wholesale AI Partners Pro`,
+   amount `2700`, currency `USD`, interval `monthly`. Copy its plan code (`PLN_...`).
+2. Confirm **USD charging and USD settlement are enabled** on the Paystack
+   account in the Paystack dashboard. If USD is not enabled, Paystack will
+   reject USD transactions. The app cannot enable this.
+3. Settings > API Keys & Webhooks: copy the secret key (`sk_test_...` first,
+   `sk_live_...` only for real payments) and set the webhook URL to
+   `<public-url>/api/subscription/paystack/webhook`. Copy the webhook secret (`whsec_...`).
+4. Set server env vars `WAP_PAYSTACK_SECRET_KEY`, `WAP_PAYSTACK_PLAN_CODE`,
+   `WAP_PAYSTACK_WEBHOOK_SECRET`, `WAP_PUBLIC_URL`, restart, then test with a
+   Paystack test card before switching to the live key.
+5. Exact steps are also returned by `GET /api/integrations/paystack/setup-info`
+   (no secrets in the response).
+
+**Not verified live:** no live Paystack account exists here, no live key was
+used, no real payment was processed. The test suite uses the test transport
+(`WAP_ALLOW_TEST_ACTIVATE=1` + `WAP_PAYSTACK_TEST_TRANSPORT=1`) with canned
+responses; webhook signature verification is real even in tests. A live
+test-card payment on the deployed server is still required before real
+customers are charged.
+
 ## Files
 
 ```
@@ -324,13 +387,15 @@ wholesale-ai-partners-python/
   README.md            this file
   requirements.txt     fastapi, uvicorn, pydantic
   run.sh               create venv, install, start server
-  test_api.py          207 end-to-end checks over HTTP (fresh DB, port 8001)
+  test_api.py          241 end-to-end checks over HTTP (fresh DB, port 8001)
   app/
-    main.py            FastAPI app v2.2: auth, leads, scoring, follow-ups,
-                       appointments, pipeline, KB, integrations, plan/limits, Gmail
+    main.py            FastAPI app v2.3: auth, leads, scoring, follow-ups,
+                       appointments, pipeline, KB, integrations, plan/limits, Gmail, Paystack
     ai.py              AI provider interface (builtin only, live AI not connected)
     gmail.py           Real Gmail connector (OAuth 2.0, encrypted token storage,
                        inbox read, send) for isaiahadebayo53@gmail.com
+    paystack.py        Real Paystack connector (USD $27 = 2700 cents, verified
+                       transactions, signed webhooks, test transport only in tests)
     integrations.py    24-connector catalog with honest setup requirements
     scheduler.py       Follow-up due/overdue job logic (never sends)
     kb/*.md            10 starter knowledge-base files
