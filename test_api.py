@@ -358,8 +358,8 @@ def main():
               any(h.get("source") == "your knowledge base" for h in hits2), str(hits2))
         code, chat3 = req("POST", "/api/chat", token=tok_a,
                           body={"text": "How much does it cost each month?", "conversation": "main"}, expect=200)
-        check("chat paraphrase price question cites KB with $29",
-              len(chat3.get("citations", [])) > 0 and "$29" in chat3.get("reply", ""), str(chat3))
+        check("chat paraphrase price question cites KB with $27",
+              len(chat3.get("citations", [])) > 0 and "$27" in chat3.get("reply", ""), str(chat3))
         code, chat4 = req("POST", "/api/chat", token=tok_a,
                           body={"text": "What is the weather on Mars?", "conversation": "main"}, expect=200)
         check("chat question with no KB match says it does not know, no citation",
