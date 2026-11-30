@@ -99,7 +99,7 @@ def main():
             return 1
 
         code, health = req("GET", "/api/health", expect=200)
-        check("health version 2.3.1, schema 6", health.get("version") == "2.3.1" and health.get("schema_version") == 6, str(health))
+        check("health version 2.4.0, schema 7", health.get("version") == "2.4.0" and health.get("schema_version") == 7, str(health))
         # --- Gmail module unit checks (no network, no real Google call)
         sys.path.insert(0, ROOT)
         from app import gmail as gm
@@ -643,6 +643,67 @@ def main():
         code, plan_h = req("GET", "/api/plan", token=tok_h, expect=200)
         check("expired paid period no longer reports Pro",
               plan_h.get("plan") != "pro", str(plan_h))
+
+        # --- v2.4.0 competitor-research improvements (fresh user, trial)
+        code, reg_i = req("POST", "/api/auth/register", body={
+            "email": "i@test.example", "password": "password123", "name": "I Wholesaler"}, expect=200)
+        tok_i = reg_i["token"]
+        code, deal_lead = req("POST", "/api/leads", token=tok_i, body={
+            "name": "Deal Seller", "property": "12 Deal St", "city": "Houston",
+            "motivation": "Inherited house, wants to sell fast", "timeline": "This week",
+            "condition": "Needs repairs", "price": "Below market, flexible",
+            "asking_price": 120000, "estimated_value": 200000, "arv": 200000,
+            "repair_estimate": 20000, "source": "PPC",
+            "decision_maker": "Yes", "phone": "+1 713 555 0009", "channel": "WhatsApp"}, expect=200)
+        did = deal_lead["id"]
+        code, got_d = req("GET", f"/api/leads/{did}", token=tok_i, expect=200)
+        check("lead stores source, ARV and repair estimate",
+              got_d.get("source") == "PPC" and got_d.get("arv") == 200000 and got_d.get("repair_estimate") == 20000, str(got_d))
+        code, src_list = req("GET", "/api/leads?source=PPC", token=tok_i, expect=200)
+        check("leads filter by source", any(l["id"] == did for l in src_list), str(len(src_list)))
+        code, day0 = req("GET", "/api/followups", token=tok_i, expect=200)
+        check("Day 0 instant-response draft created on lead creation (cycle 0, draft, due now)",
+              any(f["lead_id"] == did and f["day"] == 0 and f.get("cycle") == 0 and f["status"] == "draft" for f in day0), str(day0))
+        code, deal = req("GET", f"/api/leads/{did}/deal", token=tok_i, expect=200)
+        check("deal maths: MAO = 200000 x 0.70 - 20000 = 120000, worth an offer",
+              deal.get("mao") == 120000 and deal.get("offer_low") == 114000 and deal.get("offer_high") == 120000
+              and deal.get("verdict") == "worth_an_offer", str(deal))
+        code, brief = req("GET", f"/api/leads/{did}/brief", token=tok_i, expect=200)
+        check("pre-call brief has BANT, deal, missing fields and a next step",
+              brief.get("deal", {}).get("mao") == 120000 and "next_step" in brief and "breakdown" in brief, str(brief))
+        code, hand = req("POST", f"/api/leads/{did}/handoff", token=tok_i,
+                         body={"to": "Acquisitions rep", "note": "Hot lead, call first"}, expect=200)
+        check("handoff records brief and returns it, stage unchanged",
+              hand.get("ok") is True and hand.get("brief", {}).get("lead", {}).get("id") == did, str(hand))
+        code, got_h = req("GET", f"/api/leads/{did}", token=tok_i, expect=200)
+        check("handoff recorded in lead history",
+              any(h["field"] == "handoff" for h in got_h.get("history", [])), str(got_h.get("history")))
+        code, deal_other = req("GET", f"/api/leads/{did}/deal", token=tok_a, expect=404)
+        check("another user cannot see this lead's deal (404)", code == 404, str(deal_other))
+        code, nur = req("POST", f"/api/followups/nurture/{did}", token=tok_i, expect=200)
+        check("90-day nurture drafts Day 21/30/60/90, cycle 9",
+              [f["day"] for f in nur] == [21, 30, 60, 90] and all(f.get("cycle") == 9 for f in nur), str(nur))
+        code, nur2 = req("POST", f"/api/followups/nurture/{did}", token=tok_i, expect=200)
+        check("duplicate nurture generate creates none", nur2 == [], str(nur2))
+        code, gen3 = req("POST", f"/api/followups/generate/{did}", token=tok_i, expect=200)
+        check("Day 3/7/14 cycle still generates 3 after Day 0 + nurture",
+              [f["day"] for f in gen3] == [3, 7, 14], str(gen3))
+        start_i = (datetime.now() + timedelta(hours=12)).replace(minute=0, second=0, microsecond=0)
+        code, appt_i = req("POST", "/api/appointments", token=tok_i, body={
+            "lead_id": did, "start": start_i.isoformat(), "mode": "Phone call"}, expect=200)
+        code, dash = req("GET", "/api/dashboard/today", token=tok_i, expect=200)
+        check("Today dashboard: counts, hot leads, next actions, appointment in 24h with reminders",
+              dash.get("counts", {}).get("appointments_next_24h") == 1
+              and len(dash.get("appointments_next_24h", [])) == 1
+              and dash["appointments_next_24h"][0].get("reminder_24h") is True
+              and len(dash.get("next_actions", [])) >= 1, str(dash.get("counts")))
+        check("Today dashboard reports sample leads separately, not as real leads",
+              dash.get("counts", {}).get("sample_leads") == 6
+              and dash.get("counts", {}).get("total_leads") == 1, str(dash.get("counts")))
+        code, chat_dash = req("POST", "/api/chat", token=tok_i,
+                              body={"text": "What should I do today?", "conversation": "main"}, expect=200)
+        check("chat 'what should I do today' answers from the dashboard",
+              "hot leads" in chat_dash.get("reply", "").lower(), str(chat_dash.get("reply")))
 
         # --- free-plan limits: expire user A's trial in the DB, then count
         conn = sqlite3.connect(DB)

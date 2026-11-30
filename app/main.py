@@ -1,5 +1,22 @@
 """
-Wholesale AI Partners - Python + FastAPI version 2.3.1 (production foundation, Phase 4 Paystack).
+Wholesale AI Partners - Python + FastAPI version 2.4.0 (competitor-research improvements, 2026-12-01).
+
+ChatGPT-like interface, chat first. Persistent SQLite storage with
+migrations, real user authentication and account isolation, server-enforced
+subscription limits, BANT scoring in backend code, Day 3/7/14 follow-up
+scheduler, appointment booking with overlap check, pipeline, knowledge
+base with citations, 24-connector framework (all honestly Not connected
+until genuinely implemented), Paystack subscription: USD $27/month = 2700 cents, verified
+transactions + signed webhooks only; no frontend success message
+grants Pro (see app/paystack.py).
+
+v2.4.0 (2026-12-01, competitor research, no live services added):
+speed-to-lead Day 0 instant-response draft on every new lead, 90-day
+nurture drafts (Day 21/30/60/90, opt-in), deal maths (MAO / ARV / repair
+estimate / offer range), a Today dashboard (hot leads, overdue follow-ups,
+today's appointments with 24h/1h reminders, stale leads), a pre-call /
+handoff brief per lead, and lead source attribution. Full findings in
+COMPETITOR-RESEARCH-2026-12-01.md. Price unchanged: $27/month.
 
 ChatGPT-like interface, chat first. Persistent SQLite storage with
 migrations, real user authentication and account isolation, server-enforced
@@ -58,7 +75,7 @@ STATIC_DIR = BASE / "static"
 TRIAL_DAYS = 3
 FREE_LIMITS = {"replies": 5, "outreach": 2, "appointments": 0}
 PRO_PRICE = 27
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SESSION_DAYS = 30
 APPOINTMENT_MINUTES = 30
 # The 11 pipeline stages, preserved exactly. Stage changes are validated
@@ -71,7 +88,7 @@ PIPELINE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
 BOOKABLE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
                    "Follow-up required", "Appointment scheduled"]
 
-app = FastAPI(title="Wholesale AI Partners", version="2.3.1")
+app = FastAPI(title="Wholesale AI Partners", version="2.4.0")
 security = HTTPBearer(auto_error=False)
 
 # ---------------------------------------------------------------- database
@@ -267,6 +284,16 @@ def init_db():
         _add_column(conn, "subscriptions", "email_token TEXT")
         c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         conn.commit()
+    if version < 7:
+        # v7 (2026-12-01, competitor research): lead source attribution
+        # (the field competitors' guides call the most important lead
+        # field), plus deal maths inputs: ARV and repair estimate.
+        # All three are optional; existing leads keep working with NULLs.
+        _add_column(conn, "leads", "source TEXT")
+        _add_column(conn, "leads", "arv REAL")
+        _add_column(conn, "leads", "repair_estimate REAL")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
     conn.close()
 
 
@@ -460,6 +487,53 @@ def score_source(lead):
     return "manual" if lead.get("manual_score") is not None else "automatic"
 
 
+# ---------------------------------------------------------------- deal maths
+# Competitors (REsimpli Comp AI, Apex Vivus OfferAid, REI Reply) all
+# price a deal from ARV, repairs and a maximum allowable offer. WAP
+# already stored asking_price / estimated_value but never did the maths.
+# This is deterministic arithmetic only: no comps are invented, no
+# external data is fetched. ARV defaults to estimated_value, then to
+# asking_price. MAO uses the standard wholesaler 70% rule:
+#   MAO = ARV x 0.70 - repair estimate
+# The result is an estimate to check against real comps, never a final
+# offer. Returns None fields when there is no ARV to work from.
+def deal_math(lead):
+    try:
+        arv = float(lead.get("arv") or lead.get("estimated_value") or lead.get("asking_price") or 0) or None
+    except (TypeError, ValueError):
+        arv = None
+    try:
+        repairs = float(lead.get("repair_estimate") or 0)
+    except (TypeError, ValueError):
+        repairs = 0.0
+    try:
+        asking = float(lead.get("asking_price") or 0) or None
+    except (TypeError, ValueError):
+        asking = None
+    if not arv:
+        return {"arv": None, "repair_estimate": repairs, "asking_price": asking,
+                "mao": None, "offer_low": None, "offer_high": None,
+                "spread_vs_asking": None, "verdict": "cannot_calculate",
+                "note": "Add an ARV (or an estimated value) and a repair estimate to price this deal. No comps were invented."}
+    mao = round(arv * 0.70 - repairs)
+    offer_low = round(mao * 0.95)
+    offer_high = mao
+    spread = round(mao - asking) if asking is not None else None
+    if asking is None:
+        verdict = "no_asking_price"
+    elif asking <= mao:
+        verdict = "worth_an_offer"
+    elif asking <= arv * 0.85:
+        verdict = "negotiate_down"
+    else:
+        verdict = "overpriced_vs_mao"
+    return {"arv": arv, "repair_estimate": repairs, "asking_price": asking,
+            "mao": mao, "offer_low": offer_low, "offer_high": offer_high,
+            "spread_vs_asking": spread, "verdict": verdict,
+            "formula": "MAO = ARV x 0.70 - repair estimate (70% rule, estimate only)",
+            "note": "Estimate only. Check it against real comps before making an offer."}
+
+
 # ---------------------------------------------------------------- time zones
 def _user_tz(user):
     """The user's configured time zone (ZoneInfo); America/New_York default.
@@ -606,6 +680,9 @@ class LeadIn(BaseModel):
     price: str = ""
     asking_price: float | None = None
     estimated_value: float | None = None
+    arv: float | None = None
+    repair_estimate: float | None = None
+    source: str = ""
     decision_maker: str = "Yes"
     phone: str = ""
     email: str = ""
@@ -622,6 +699,9 @@ class LeadUpdate(BaseModel):
     price: str | None = None
     asking_price: float | None = None
     estimated_value: float | None = None
+    arv: float | None = None
+    repair_estimate: float | None = None
+    source: str | None = None
     decision_maker: str | None = None
     phone: str | None = None
     email: str | None = None
@@ -711,7 +791,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": "2.3.1", "schema_version": SCHEMA_VERSION,
+    return {"ok": True, "version": "2.4.0", "schema_version": SCHEMA_VERSION,
             "ai": ai_status()}
 
 
@@ -1176,7 +1256,8 @@ def api_paystack_setup_info(user=Depends(get_current_user)):
 @app.get("/api/leads")
 def api_leads(user=Depends(get_current_user), sample: str | None = None,
               q: str | None = None, stage: str | None = None,
-              tier: str | None = None, needs_attention: bool = False):
+              tier: str | None = None, source: str | None = None,
+              needs_attention: bool = False):
     conn = db()
     sql = "SELECT * FROM leads WHERE user_id=?"
     args = [user["id"]]
@@ -1190,6 +1271,9 @@ def api_leads(user=Depends(get_current_user), sample: str | None = None,
     if tier:
         sql += " AND tier=?"
         args.append(tier)
+    if source:
+        sql += " AND source=?"
+        args.append(source)
     if q:
         sql += " AND (name LIKE ? OR property LIKE ? OR city LIKE ?)"
         args += [f"%{q}%"] * 3
@@ -1218,17 +1302,31 @@ def api_add_lead(body: LeadIn, user=Depends(get_current_user)):
     now = datetime.now().isoformat()
     cur = conn.execute(
         "INSERT INTO leads (user_id, name, property, city, motivation, timeline, condition, price,"
-        " asking_price, estimated_value, decision_maker, phone, email, channel, stage,"
+        " asking_price, estimated_value, arv, repair_estimate, source, decision_maker, phone, email, channel, stage,"
         " score, tier, sample, last_contact_at, created, updated)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New',NULL,NULL,0,?,?,?)",
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New',NULL,NULL,0,?,?,?)",
         (user["id"], body.name, body.property, body.city, body.motivation, body.timeline,
          body.condition, body.price, body.asking_price, body.estimated_value,
+         body.arv, body.repair_estimate, body.source,
          body.decision_maker, body.phone, body.email, body.channel, now, now, now))
-    conn.commit()
     lid = cur.lastrowid
+    # Speed-to-lead, Day 0: competitors answer in under 60 seconds; WAP
+    # cannot send a real SMS without a connected channel, so it creates
+    # the instant-response draft the moment the lead arrives, due now,
+    # for the user to approve. Cycle 0, so it never blocks the Day 3/7/14
+    # cycle-1 follow-ups or a next-cycle check (those only look at their
+    # own cycle). Draft only, no message is sent, no limit is consumed.
+    day0_text = (f"Hi {body.name}, thanks for reaching out about {body.property or 'your property'}. "
+                 "Are you looking for a cash offer? I can share a simple range, no pressure.")
+    conn.execute(
+        "INSERT OR IGNORE INTO followups (lead_id, user_id, day, cycle, text, channel, status,"
+        " scheduled_at, due_at, dedupe_key, created) VALUES (?,?,?,?,?,'demo','draft',?,?,?,?)",
+        (lid, user["id"], 0, 0, day0_text, now, now, f"{lid}:0:0", now))
+    conn.commit()
     conn.close()
     return {"ok": True, "id": lid, "sample": False,
-            "note": "Real lead created. It is not marked SAMPLE and is separate from demo data."}
+            "note": "Real lead created. It is not marked SAMPLE and is separate from demo data. "
+                    "A Day 0 instant-response draft was created, due now, for your approval."}
 
 
 @app.get("/api/leads/{lead_id}")
@@ -1418,6 +1516,160 @@ def api_pipeline(user=Depends(get_current_user)):
     return out
 
 
+# ---------------------------------------------------------------- dashboard / deal / brief
+# Competitor pattern (Follow Up Boss Smart Lists, REsimpli KPI dashboard,
+# Apex Vivus "Humphrey morning email", rkindl Monday report): one place
+# that answers "who do I call first today?" without opening five screens.
+def _dashboard_data(conn, user):
+    now = datetime.now()
+    leads = [lead_dict(r) for r in conn.execute(
+        "SELECT * FROM leads WHERE user_id=? ORDER BY score DESC", (user["id"],))]
+    real = [l for l in leads if not l.get("sample")]
+    followups = [dict(r) for r in conn.execute(
+        "SELECT f.*, l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id "
+        "WHERE f.user_id=? ORDER BY f.due_at", (user["id"],))]
+    overdue = [f for f in followups if f["status"] == "overdue"]
+    due = [f for f in followups if f["status"] == "due"]
+    appts = [dict(r) for r in conn.execute(
+        "SELECT a.*, l.name AS lead_name FROM appointments a JOIN leads l ON l.id=a.lead_id "
+        "WHERE a.user_id=? AND a.status='booked' ORDER BY a.start", (user["id"],))]
+    upcoming = []
+    for a in appts:
+        try:
+            start = datetime.fromisoformat(a["start"])
+        except (TypeError, ValueError):
+            continue
+        delta_h = (start - now).total_seconds() / 3600
+        if -1 <= delta_h <= 24:
+            a = dict(a)
+            a["reminder_24h"] = delta_h <= 24
+            a["reminder_1h"] = delta_h <= 1
+            a["hours_until"] = round(delta_h, 1)
+            upcoming.append(a)
+    stale = []
+    for l in real:
+        last = l.get("last_contact_at")
+        days = None
+        if last:
+            try:
+                days = (now - datetime.fromisoformat(last)).days
+            except ValueError:
+                days = None
+        if l.get("opt_out"):
+            continue
+        if days is None or days >= 9:
+            stale.append({**l, "days_since_contact": days})
+    hot = [l for l in real if l.get("tier") == "Hot" and not l.get("opt_out")]
+    actions = []
+    for l in hot:
+        actions.append({"priority": 1, "type": "call_hot_lead", "lead_id": l["id"],
+                        "lead_name": l["name"], "reason": f"Hot ({l.get('score')}/100), no appointment yet" if l.get("stage") != "Appointment scheduled" else f"Hot ({l.get('score')}/100)"})
+    for f in overdue:
+        actions.append({"priority": 2, "type": "followup_overdue", "lead_id": f["lead_id"],
+                        "lead_name": f.get("lead_name"), "reason": f"Day {f['day']} follow-up overdue (cycle {f.get('cycle', 1)})"})
+    for a in upcoming:
+        actions.append({"priority": 2, "type": "appointment_soon", "lead_id": a["lead_id"],
+                        "lead_name": a.get("lead_name"), "reason": f"Appointment in {a['hours_until']}h ({a['start']})"})
+    for l in stale[:10]:
+        actions.append({"priority": 3, "type": "stale_lead", "lead_id": l["id"],
+                        "lead_name": l["name"], "reason": f"No contact for {l.get('days_since_contact')} days" if l.get("days_since_contact") is not None else "Never contacted"})
+    actions.sort(key=lambda x: x["priority"])
+    return {"date": now.date().isoformat(), "counts": {
+                "total_leads": len(real), "sample_leads": len(leads) - len(real), "hot": len(hot),
+                "overdue_followups": len(overdue), "due_followups": len(due),
+                "appointments_next_24h": len(upcoming), "stale_leads": len(stale)},
+            "hot_leads": hot, "overdue_followups": overdue, "due_followups": due,
+            "appointments_next_24h": upcoming, "stale_leads": stale,
+            "next_actions": actions}
+
+
+@app.get("/api/dashboard/today")
+def api_dashboard_today(user=Depends(get_current_user)):
+    conn = db()
+    out = _dashboard_data(conn, user)
+    conn.close()
+    return out
+
+
+def _lead_brief(conn, user, lead):
+    score, tier, breakdown = score_lead_auto(lead)
+    if lead.get("manual_score") is not None:
+        score, tier = int(lead["manual_score"]), lead.get("tier") or tier
+    followups = [dict(r) for r in conn.execute(
+        "SELECT * FROM followups WHERE lead_id=? AND user_id=? AND status IN ('draft','approved','scheduled','due','overdue') ORDER BY due_at LIMIT 1",
+        (lead["id"], user["id"]))]
+    appts = [dict(r) for r in conn.execute(
+        "SELECT * FROM appointments WHERE lead_id=? AND user_id=? AND status='booked' ORDER BY start LIMIT 1",
+        (lead["id"], user["id"]))]
+    history = [dict(r) for r in conn.execute(
+        "SELECT * FROM lead_history WHERE lead_id=? ORDER BY id DESC LIMIT 5", (lead["id"],))]
+    deal = deal_math(lead)
+    if tier == "Hot":
+        next_step = "Call them now and book a time. Do not wait for a follow-up cycle."
+    elif tier == "Warm":
+        next_step = "Send a follow-up, do not push. Offer a simple offer range."
+    else:
+        next_step = "Put them in nurture (Day 21/30/60/90) and check back later."
+    return {"lead": lead_dict(lead), "score": score, "tier": tier,
+            "score_source": score_source(lead), "breakdown": breakdown,
+            "missing": breakdown.get("missing", []), "deal": deal,
+            "next_followup": followups[0] if followups else None,
+            "next_appointment": appts[0] if appts else None,
+            "recent_history": history, "next_step": next_step}
+
+
+@app.get("/api/leads/{lead_id}/deal")
+def api_lead_deal(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = deal_math(dict(row))
+    conn.close()
+    return {"lead_id": lead_id, **out}
+
+
+@app.get("/api/leads/{lead_id}/brief")
+def api_lead_brief(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = _lead_brief(conn, user, dict(row))
+    conn.close()
+    return out
+
+
+class HandoffIn(BaseModel):
+    note: str = ""
+    to: str = ""
+
+
+@app.post("/api/leads/{lead_id}/handoff")
+def api_lead_handoff(lead_id: int, body: HandoffIn, user=Depends(get_current_user)):
+    """Human handoff (competitors: live handoff, warm transfer, hot-lead
+    alert). Records who the lead is being handed to and why, with the
+    full brief attached, so the person taking over does not start cold.
+    The lead stage is not changed; the handoff is a recorded event."""
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    lead = dict(row)
+    brief = _lead_brief(conn, user, lead)
+    _history(conn, lead_id, user["id"], "handoff", lead.get("stage"), lead.get("stage"),
+             f"Handed off to {body.to or 'acquisitions rep'}. {body.note or ''} "
+             f"Score {brief['score']}/100 {brief['tier']}. Next step: {brief['next_step']}".strip())
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": lead_id, "handoff_to": body.to or "acquisitions rep",
+            "brief": brief,
+            "note": "Handoff recorded in lead history with the full brief. No message was sent automatically."}
+
+
 # ---------------------------------------------------------------- follow-ups
 FOLLOWUP_DRAFTS = {
     3: ("Hi {name}, just checking in. I saw your note about the house and I wanted to help, "
@@ -1469,6 +1721,54 @@ def api_gen_followups(lead_id: int, user=Depends(get_current_user)):
             (lead_id, user["id"], day, 1, text, base.isoformat(), due.isoformat(),
              dedupe, datetime.now().isoformat()))
         out.append({"id": cur.lastrowid, "day": day, "text": text,
+                    "status": "draft", "due_at": due.isoformat()})
+    conn.commit()
+    conn.close()
+    return out
+
+
+NURTURE_DRAFTS = {
+    21: ("Hi {name}, checking back in. A lot of sellers find the timing is right a few weeks later. "
+         "Would a quick 10-minute call this week help?"),
+    30: ("Hi {name}, it has been about a month. If you are still thinking about selling, "
+         "I can share a fresh, simple offer range, no pressure."),
+    60: ("Hi {name}, just keeping in touch. The market has moved a little since we last spoke. "
+         "Want me to check what your house could bring now?"),
+    90: ("Hi {name}, it has been 90 days. If the timing is better now, I am here. "
+         "Reply YES and I will call you, or reply NO and I will stop checking in."),
+}
+
+
+@app.post("/api/followups/nurture/{lead_id}")
+def api_gen_nurture(lead_id: int, user=Depends(get_current_user)):
+    """Long-term nurture, opt-in only (competitors nurture 90 days, and
+    most deals close between the 5th and 12th touch). Day 21/30/60/90
+    drafts, cycle 9 so they never collide with the Day 3/7/14 cycles.
+    Draft-first, approve before sending, opt-out blocked, duplicates
+    prevented by dedupe_key. The Day 3/7/14 cycle is untouched."""
+    conn = db()
+    lead = _own_lead(conn, lead_id, user["id"])
+    if not lead:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    if lead["opt_out"]:
+        conn.close()
+        raise HTTPException(409, "Lead has opted out. No follow-ups will be created.")
+    base = datetime.fromisoformat(lead["last_contact_at"]) if lead["last_contact_at"] \
+        else datetime.now()
+    out = []
+    for day, template in NURTURE_DRAFTS.items():
+        dedupe = f"{lead_id}:{day}:9"
+        if conn.execute("SELECT id FROM followups WHERE dedupe_key=?", (dedupe,)).fetchone():
+            continue
+        due = base + timedelta(days=day)
+        text = template.format(name=lead["name"])
+        cur = conn.execute(
+            "INSERT INTO followups (lead_id, user_id, day, cycle, text, channel, status,"
+            " scheduled_at, due_at, dedupe_key, created) VALUES (?,?,?,?,?,'demo','draft',?,?,?,?)",
+            (lead_id, user["id"], day, 9, text, base.isoformat(), due.isoformat(),
+             dedupe, datetime.now().isoformat()))
+        out.append({"id": cur.lastrowid, "day": day, "cycle": 9, "text": text,
                     "status": "draft", "due_at": due.isoformat()})
     conn.commit()
     conn.close()
@@ -1816,6 +2116,34 @@ def _rule_engine(text: str, context: dict) -> dict:
                 "\n\nWant me to draft a follow-up for the first one?"
         else:
             reply = "No hot leads yet. Want me to qualify a lead for you?"
+    elif "today" in low or "dashboard" in low or "what should i do" in low or "who do i call" in low:
+        dash = _dashboard_data(conn, user)
+        c = dash["counts"]
+        lines = [f"Today: {c['hot']} hot leads, {c['overdue_followups']} overdue follow-ups, "
+                 f"{c['due_followups']} due, {c['appointments_next_24h']} appointments in the next 24 hours, "
+                 f"{c['stale_leads']} stale leads."]
+        for a in dash["next_actions"][:6]:
+            lines.append(f"- {a['lead_name']}: {a['reason']}")
+        reply = "\n".join(lines)
+    elif "deal" in low or "mao" in low or "offer" in low:
+        row = conn.execute(
+            "SELECT * FROM leads WHERE user_id=? AND tier='Hot' ORDER BY score DESC",
+            (user["id"],)).fetchone()
+        if not row:
+            row = conn.execute("SELECT * FROM leads WHERE user_id=? ORDER BY score DESC",
+                               (user["id"],)).fetchone()
+        if not row:
+            reply = "You have no leads yet. Add a lead with an ARV and a repair estimate, then I can price the deal."
+        else:
+            lead = dict(row)
+            d = deal_math(lead)
+            if d["mao"] is None:
+                reply = (f"{lead['name']}: I cannot price this deal yet. {d['note']}")
+            else:
+                reply = (f"{lead['name']} - {lead['property']}, {lead['city']}\n"
+                         f"ARV ${d['arv']:,.0f}, repairs ${d['repair_estimate']:,.0f}, asking ${d['asking_price']:,.0f} "
+                         f"so MAO is ${d['mao']:,.0f} ({d['formula']}). Offer range ${d['offer_low']:,.0f} to ${d['offer_high']:,.0f}. "
+                         f"Verdict: {d['verdict']}. {d['note']}")
     elif "qualify" in low:
         row = conn.execute(
             "SELECT * FROM leads WHERE user_id=? AND score IS NULL ORDER BY id LIMIT 1",
