@@ -55,7 +55,7 @@ STATIC_DIR = BASE / "static"
 
 TRIAL_DAYS = 3
 FREE_LIMITS = {"replies": 5, "outreach": 2, "appointments": 0}
-PRO_PRICE = 29
+PRO_PRICE = 27
 SCHEMA_VERSION = 4
 SESSION_DAYS = 30
 APPOINTMENT_MINUTES = 30
@@ -498,7 +498,7 @@ def paywall_message(user, kind):
     u = today_usage(user["id"])
     reset = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d 00:00")
     return (f"You have used {u[kind]} of {FREE_LIMITS[kind]} free {kind} today. "
-            f"Limits reset at {reset}. Upgrade to $29/month Pro for unlimited. "
+            f"Limits reset at {reset}. Upgrade to $27/month Pro for unlimited. "
             f"Your leads and appointments are safe, nothing is deleted.")
 
 
@@ -742,7 +742,7 @@ def api_upgrade(user=Depends(get_current_user)):
     Real billing needs Paystack set up (see /api/integrations/paystack/setup-info)."""
     return {"ok": False, "demo": True, "plan": plan_state(user)["plan"],
             "note": "Demo checkout only. No real money was taken and your plan did not change. "
-                    "To take real $29/month payments, set up Paystack (intended provider) "
+                    "To take real $27/month payments, set up Paystack (intended provider) "
                     "and connect it; see Integrations > Paystack for the exact setup."}
 
 

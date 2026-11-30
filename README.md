@@ -101,8 +101,7 @@ v2 database.
 ## What v2.2 added (Phase 3: Gmail first, 2026-11-30)
 
 Gmail is the first real integration, end to end, for the designated
-account **isaiahadebayo53@gmail.com** (user instruction; the Muse Gmail
-connector's only account is the same address). No other account is used,
+account **isaiahadebayo53@gmail.com** (user instruction; the Gmail connector's only account is the same address). No other account is used,
 and the callback rejects a consent given with a different Google account.
 
 - **Real OAuth 2.0** (`app/gmail.py`, Google's official endpoints only:
@@ -210,7 +209,7 @@ and the callback rejects a consent given with a different Google account.
   set `WAP_AI_PROVIDER` and `WAP_AI_API_KEY` as server environment
   variables, and register it. No OpenAI call, no API-key field in the
   frontend, no key is ever pasted in chat.
-- **Trial and price.** 3-day unlimited trial, no card. Then $29/month Pro,
+- **Trial and price.** 3-day unlimited trial, no card. Then $27/month Pro,
   or a free plan forever: **5 agent replies / day, 2 outreach / day,
   0 appointments / day**, 2–3 accounts. Limits are enforced server-side
   per user (402 paywall at the limit, with remaining usage and reset

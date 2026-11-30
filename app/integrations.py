@@ -85,15 +85,15 @@ CONNECTORS = [
      ["users:read", "scheduled_events:read", "scheduled_events:write"],
      "Calendly OAuth app.",
      None),
-    ("stripe", "Stripe", "Take $29/month payments", "api_key",
+    ("stripe", "Stripe", "Take $27/month payments", "api_key",
      ["payments.read", "payments.write"],
      "Stripe account and restricted API key (server side only). "
      "Stripe does not support Nigerian businesses directly; use Paystack "
      "unless a supported entity exists.",
      None),
-    ("paystack", "Paystack", "Take $29/month payments", "api_key",
+    ("paystack", "Paystack", "Take $27/month payments", "api_key",
      ["payments.read", "payments.write"],
-     "Paystack account, secret key and a $29/month plan created in the "
+     "Paystack account, secret key and a $27/month plan created in the "
      "Paystack dashboard (server side only). This is the intended live provider.",
      None),
     ("flutterwave", "Flutterwave", "Take payments", "api_key",
