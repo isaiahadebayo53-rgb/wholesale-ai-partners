@@ -1,0 +1,63 @@
+# Wholesale AI Partners - Render deployment (prepared for review, NOT deployed)
+#
+# EXPECTED GITHUB REPO LAYOUT - this resolves the rootDir mismatch:
+#   Repo root = contents of ~/workspace/wholesale-ai-partners-python/
+#   - render.yaml          <- this file, at repo root
+#   - requirements.txt     <- at repo root
+#   - app/                 <- at repo root, app/main.py, app/gmail.py, etc.
+#   - test_api.py, README.md, run.sh
+#   rootDir is OMITTED on purpose: Render defaults to the repo root,
+#   which is the folder containing requirements.txt and app/.
+#   Do NOT set rootDir: wholesale-ai-partners-python unless the repo
+#   actually contains that as a subfolder - it does not in this layout.
+#   The old ~/workspace/github-push/wholesale-ai-partners/python/ layout
+#   is superseded and must NOT be used for this deploy.
+#
+# SERVICE NAME / URL:
+#   Service name: wholesale-ai-partners
+#   Render URL: PLACEHOLDER - do NOT use the guessed URL below.
+#   Render derives the URL from the service name, but if that name is
+#   already taken, Render adds a suffix and the URL will differ.
+#   VERIFY the actual URL in the Render dashboard after creation, then
+#   replace <render-service-url> below with exactly that URL, and add
+#   the same URL to the Google Cloud OAuth client redirect URIs, before
+#   connecting Gmail. A mismatch will make Google reject the callback.
+#
+# SECRETS: values marked sync: false are NOT in this file. Set them in
+#   the Render dashboard, Environment Variables, never in chat or git.
+#   WAP_TOKEN_SECRET must be set before first Gmail connect, and must
+#   never change afterwards, or stored Gmail tokens become undecryptable.
+#   See app/gmail.py _encryption_key().
+
+services:
+  - type: web
+    name: wholesale-ai-partners
+    env: python
+    plan: starter
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    numInstances: 1
+    disk:
+      name: wap-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: WAP_DB_PATH
+        value: /data/data.db
+      - key: WAP_GOOGLE_REDIRECT_URI
+        value: https://<render-service-url>/api/integrations/gmail/callback
+      - key: WAP_TOKEN_SECRET
+        sync: false
+      - key: WAP_GOOGLE_CLIENT_ID
+        sync: false
+      - key: WAP_GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: WAP_AI_PROVIDER
+        sync: false
+      - key: WAP_AI_API_KEY
+        sync: false
