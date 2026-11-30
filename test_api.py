@@ -99,7 +99,7 @@ def main():
             return 1
 
         code, health = req("GET", "/api/health", expect=200)
-        check("health version 2.3.0, schema 5", health.get("version") == "2.3.0" and health.get("schema_version") == 5, str(health))
+        check("health version 2.3.1, schema 6", health.get("version") == "2.3.1" and health.get("schema_version") == 6, str(health))
         # --- Gmail module unit checks (no network, no real Google call)
         sys.path.insert(0, ROOT)
         from app import gmail as gm
@@ -581,6 +581,68 @@ def main():
         code, upg_c = req("POST", "/api/upgrade", token=tok_c, expect=200)
         check("demo upgrade still does NOT grant Pro after cancel",
               upg_c.get("demo") is True and upg_c.get("plan") in ("free", "trial"), str(upg_c))
+
+        # --- Paystack gaps fixed in v2.3.1: cross-user isolation, duplicate
+        # subscription.create, deprecated webhook signature, wrong-plan
+        # subscription.create, and expired paid periods
+        code, reg_f = req("POST", "/api/auth/register", body={
+            "email": "f@test.example", "password": "password123", "name": "F Wholesaler"}, expect=200)
+        tok_f = reg_f["token"]
+        code, cb_f = req("GET", f"/api/subscription/paystack/callback?reference={ref1}",
+                         token=tok_f)
+        check("callback by another user for someone else's reference is 403",
+              code == 403, str(cb_f))
+        code, stat_f = req("GET", "/api/subscription/status", token=tok_f, expect=200)
+        check("another user does not see the first user's subscription",
+              stat_f.get("subscription") is None, str(stat_f))
+        code, wh_sub2 = req_raw("POST", "/api/subscription/paystack/webhook", wh_sub,
+                                {"Paystack-Signature": ps.sign_test_webhook(wh_sub, "test-webhook-secret")})
+        check("duplicate subscription.create returns 200", code == 200, str(wh_sub2))
+        conn = sqlite3.connect(DB)
+        n_sub = conn.execute("SELECT COUNT(*) n FROM subscriptions WHERE paystack_subscription_code='SUB_test1'").fetchone()[0]
+        conn.close()
+        check("duplicate subscription.create does not duplicate subscription", n_sub == 1, str(n_sub))
+        import hashlib as _hl, hmac as _hm
+        old_sig = _hm.new(b"test-webhook-secret", wh_body, _hl.sha512).hexdigest()
+        code, wh_old = req_raw("POST", "/api/subscription/paystack/webhook", wh_body,
+                               {"X-Paystack-Signature": old_sig})
+        check("webhook with valid deprecated signature returns 200", code == 200, str(wh_old))
+        code, wh_old_bad = req_raw("POST", "/api/subscription/paystack/webhook", wh_body,
+                                   {"X-Paystack-Signature": "badbad"})
+        check("webhook with bad deprecated signature returns 401", code == 401, str(wh_old_bad))
+        code, reg_g = req("POST", "/api/auth/register", body={
+            "email": "g@test.example", "password": "password123", "name": "G Wholesaler"}, expect=200)
+        tok_g = reg_g["token"]
+        wh_wrong = json.dumps({"event": "subscription.create", "data": {
+            "subscription_code": "SUB_wrongplan-wrongplan", "status": "active",
+            "customer": {"email": "g@test.example"},
+            "next_payment_date": "2026-12-30T00:00:00"}}).encode()
+        code, wh_w = req_raw("POST", "/api/subscription/paystack/webhook", wh_wrong,
+                             {"Paystack-Signature": ps.sign_test_webhook(wh_wrong, "test-webhook-secret")})
+        check("wrong-plan subscription.create returns 200 without granting Pro", code == 200, str(wh_w))
+        code, plan_g = req("GET", "/api/plan", token=tok_g, expect=200)
+        check("wrong-plan subscription.create does NOT grant Pro",
+              plan_g.get("plan") != "pro", str(plan_g))
+        conn = sqlite3.connect(DB)
+        pend = conn.execute("SELECT status FROM subscriptions WHERE paystack_subscription_code='SUB_wrongplan-wrongplan'").fetchone()
+        conn.close()
+        check("wrong-plan subscription recorded as pending",
+              pend is not None and pend[0] == "pending", str(pend))
+        code, reg_h = req("POST", "/api/auth/register", body={
+            "email": "h@test.example", "password": "password123", "name": "H Wholesaler"}, expect=200)
+        tok_h = reg_h["token"]
+        code, init_h = req("POST", "/api/subscription/paystack/initialize", token=tok_h, body={}, expect=200)
+        code, cb_h = req("GET", f"/api/subscription/paystack/callback?reference={init_h['reference']}",
+                         token=tok_h, expect=200)
+        check("user H callback grants Pro", cb_h.get("plan") == "pro", str(cb_h))
+        conn = sqlite3.connect(DB)
+        conn.execute("UPDATE subscriptions SET current_period_end=? WHERE user_id=(SELECT id FROM users WHERE email='h@test.example')",
+                     ((datetime.now() - timedelta(days=1)).isoformat(),))
+        conn.commit()
+        conn.close()
+        code, plan_h = req("GET", "/api/plan", token=tok_h, expect=200)
+        check("expired paid period no longer reports Pro",
+              plan_h.get("plan") != "pro", str(plan_h))
 
         # --- free-plan limits: expire user A's trial in the DB, then count
         conn = sqlite3.connect(DB)

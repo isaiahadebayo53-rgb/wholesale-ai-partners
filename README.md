@@ -330,7 +330,7 @@ When Gmail is not connected, follow-up "send" is recorded as
 - Single-server SQLite. For many wholesalers, move to Postgres with the
   same per-user schema, plus a real job queue for follow-ups.
 
-## Paystack subscription (v2.3)
+## Paystack subscription (v2.3.1)
 
 **Price, fixed:** USD **$27.00 per month = 2700 cents**, currency `"USD"`.
 This is NOT NGN 27,000 and NOT NGN 2,700,000. Paystack's API takes the
@@ -355,15 +355,31 @@ Processing is idempotent by payment reference (UNIQUE), so a duplicate
 webhook delivery never creates a second payment. `subscription.disable`
 downgrades the plan to free (only if that subscription was the active one);
 a failed payment is recorded but never downgrades an active paid period;
-`subscription.not_renew` marks the subscription non-renewing. The demo
-`POST /api/upgrade` endpoint never grants Pro.
+`subscription.not_renew` marks the subscription non-renewing. `subscription.create`
+does NOT grant Pro on the webhook payload alone: the subscription is fetched
+from Paystack and must verify as active, amount 2700, currency USD, or it is
+recorded as pending with no plan change. Cancel uses the subscription's
+`email_token` (stored at activation, fetched from Paystack if missing), never
+the card authorization code, which Paystack's disable endpoint rejects. A paid
+period whose `current_period_end` has passed is downgraded to free on the next
+authenticated request, so a missed expiry webhook cannot keep Pro forever.
+The demo `POST /api/upgrade` endpoint never grants Pro.
 
 **What the owner must do (no secrets in chat or in the repo):**
 1. In the Paystack dashboard, create a plan: name `Wholesale AI Partners Pro`,
    amount `2700`, currency `USD`, interval `monthly`. Copy its plan code (`PLN_...`).
 2. Confirm **USD charging and USD settlement are enabled** on the Paystack
    account in the Paystack dashboard. If USD is not enabled, Paystack will
-   reject USD transactions. The app cannot enable this.
+   reject USD transactions. The app cannot enable this. USD settlement in
+   Nigeria is a Paystack public pilot: international cards settle in naira by
+   default; USD payout needs a **Zenith Bank USD domiciliary account** added
+   in Paystack Settings (reviewed within 24 hours), settles T+2, and USD
+   charges cost 3.9%. International payments must be requested in the
+   dashboard (response within 48 working hours) after business activation.
+   A Paystack Starter Business has a lifetime USD collections limit of
+   USD 5,000; upgrade to Registered Business to remove it. Without a Zenith
+   USD domiciliary account, customers can still be charged USD but the money
+   settles in naira, converted by Paystack.
 3. Settings > API Keys & Webhooks: copy the secret key (`sk_test_...` first,
    `sk_live_...` only for real payments) and set the webhook URL to
    `<public-url>/api/subscription/paystack/webhook`. Copy the webhook secret (`whsec_...`).

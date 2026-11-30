@@ -178,15 +178,39 @@ def verify_transaction(reference: str) -> dict:
                     "currency": CURRENCY, "customer": {"email": email},
                     "authorization": {"authorization_code": "AUTH_test",
                                       "channel": "card", "last4": "4242"},
-                    "subscription": {"subscription_code": "SUB_test1", "status": "active"}}
+                    # Test transport only: derive a unique subscription code per
+                    # reference, like real Paystack (one code per subscription).
+                    # A shared code would let one user's activation overwrite
+                    # another user's subscription row.
+                    "subscription": {"subscription_code": "SUB_test_" + reference.replace("wap-", "").replace("-", "")[:16],
+                                     "status": "active",
+                                     "email_token": "test-email-token"}}
         return {"status": True, "message": "Verification successful (TEST TRANSPORT)",
                 "data": data}
     return _http_json("GET", f"/transaction/verify/{urllib.parse.quote(reference, safe='')}")
 
 
+def fetch_subscription(code: str) -> dict:
+    """Fetch a subscription from Paystack (GET /subscription/{code}).
+    Used to verify a subscription.create webhook before granting Pro."""
+    if _test_mode():
+        # Test-only marker: a code ending in -wrongplan fetches a wrong-amount
+        # subscription, so tests can prove subscription.create does not grant
+        # Pro on a wrong-plan webhook.
+        amt = 1000 if code.endswith("-wrongplan") else AMOUNT_MINOR
+        return {"status": True, "message": "Subscription fetched (TEST TRANSPORT)",
+                "data": {"subscription_code": code, "status": "active",
+                         "amount": amt, "currency": CURRENCY,
+                         "plan": {"plan_code": config()["plan_code"]},
+                         "email_token": "test-email-token",
+                         "next_payment_date": "2026-12-30T00:00:00"}}
+    return _http_json("GET", f"/subscription/{urllib.parse.quote(code, safe='')}")
+
+
 def disable_subscription(code: str, token: str) -> dict:
-    """Disable a Paystack subscription. `token` is the customer's email token
-    (Paystack's disable endpoint takes code + token)."""
+    """Disable a Paystack subscription. `token` MUST be the subscription's
+    email_token (from the subscription object / webhook), NOT the card
+    authorization code. Paystack rejects disable calls with the wrong token."""
     if _test_mode():
         return {"status": True, "message": "Subscription disabled (TEST TRANSPORT)"}
     return _http_json("POST", "/subscription/disable", {"code": code, "token": token})
@@ -207,17 +231,27 @@ def verify_webhook(raw_body: bytes, headers) -> bool:
     get = headers.get if hasattr(headers, "get") else lambda k, d=None: None
     new_sig = get("Paystack-Signature") or get("paystack-signature")
     if new_sig:
-        try:
-            parts = dict(p.split("=", 1) for p in new_sig.split(",") if "=" in p)
-            ts = int(parts["t"])
-            v1 = parts["v1"]
-        except (KeyError, ValueError):
+        # Paystack may send several v1 values (key rotation); accept any match.
+        ts = None
+        v1s = []
+        for part in new_sig.split(","):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k.strip() == "t":
+                try:
+                    ts = int(v.strip())
+                except ValueError:
+                    return False
+            elif k.strip() == "v1":
+                v1s.append(v.strip())
+        if ts is None or not v1s:
             return False
         if abs(time.time() - ts) > WEBHOOK_TOLERANCE_SECONDS:
             return False
         expected = hmac.new(secret, f"{ts}.".encode() + raw_body,
                             hashlib.sha512).hexdigest()
-        return hmac.compare_digest(expected, v1)
+        return any(hmac.compare_digest(expected, v1) for v1 in v1s)
     old_sig = get("X-Paystack-Signature") or get("x-paystack-signature")
     if old_sig:
         expected = hmac.new(secret, raw_body, hashlib.sha512).hexdigest()

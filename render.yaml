@@ -61,3 +61,11 @@ services:
         sync: false
       - key: WAP_AI_API_KEY
         sync: false
+      - key: WAP_PAYSTACK_SECRET_KEY
+        sync: false
+      - key: WAP_PAYSTACK_PLAN_CODE
+        sync: false
+      - key: WAP_PAYSTACK_WEBHOOK_SECRET
+        sync: false
+      - key: WAP_PUBLIC_URL
+        sync: false
