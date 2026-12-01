@@ -2,10 +2,12 @@
 
 Audit, repair, and production-readiness upgrade of the existing Python
 app at `~/workspace/wholesale-ai-partners-python/` (FastAPI + SQLite).
-Branch: `audit-repair-v2.7`, based on `main` (v2.3.1 merged; draft PRs
-#5 v2.4.0 and #6 v2.6.0 open, NOT merged, NOT superseded by this work).
-Price unchanged: **$27/month**. No merge, no deploy, no paid resources,
-no live secrets set.
+Branch: `audit-repair-v2.7`, based on `live-providers-v2.6` (PR #6's head,
+commit `11709a1c`), so the PR diff is the audit repair only. Draft PRs
+#5 v2.4.0 and #6 v2.6.0 are open, NOT merged. Merge PR #6 first, then
+this; merging this PR before PR #6 would also bring PR #6's content
+into main. Price unchanged: **$27/month**. No merge, no deploy, no paid
+resources, no live secrets set.
 
 ## What was wrong, with actual causes and files
 
@@ -247,9 +249,9 @@ still applies, and no step below was done or faked:
 ## What remains unfinished
 
 - Merge/deploy of this PR needs explicit owner approval naming the PR.
-  Draft PRs #5 (v2.4.0) and #6 (v2.6.0) are still open and unmerged;
-  this branch is based on `main`, so it does not carry their changes.
-  Merging order with #5/#6 still needs a decision.
+  Draft PRs #5 (v2.4.0) and #6 (v2.6.0) are still open and unmerged.
+  This branch is stacked on PR #6's head, so merge PR #6 first; merging
+  this PR first would also bring PR #6's content into main.
 - The static preview artifact (`wholesale-ai-partners`) still shows the
   old seeded-sample behaviour; it is a superseded UI source and was not
   changed here.
