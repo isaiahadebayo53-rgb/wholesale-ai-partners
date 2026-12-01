@@ -1,5 +1,5 @@
 """
-Wholesale AI Partners - Python + FastAPI version 2.3.1 (production foundation, Phase 4 Paystack).
+Wholesale AI Partners - Python + FastAPI version 2.6.0 (live providers in code, 2026-12-01).
 
 ChatGPT-like interface, chat first. Persistent SQLite storage with
 migrations, real user authentication and account isolation, server-enforced
@@ -10,10 +10,44 @@ until genuinely implemented), Paystack subscription: USD $27/month = 2700 cents,
 transactions + signed webhooks only; no frontend success message
 grants Pro (see app/paystack.py).
 
-AI: built-in rule-based agent only, labelled "Built-in agent". No live AI
-service is connected, no external AI API is called, and there is no
-OpenAI / API-key field in the frontend. See app/ai.py for the provider
-interface and the exact configuration a live provider would need.
+v2.6.0 (2026-12-01, live providers implemented in code, no live keys set):
+  provider-agnostic live AI (OpenAI / Anthropic / Gemini / OpenAI-compatible,
+  env only, rule-based fallback), Twilio SMS and missed-call text-back,
+  WhatsApp Cloud API, Google Calendar sync for appointments, a property
+  data / comps provider interface (estimate only, no comps invented),
+  an e-signature provider interface, and cost-per-contract reporting in
+  the weekly report (needs marketing spend recorded per source). All
+  providers have a clearly labelled test transport; no real message,
+  call, event or envelope is sent without live credentials on the server.
+v2.5.0 (2026-12-01, competitor research round 2, no live services added):
+  next action on every lead (CarrotCRM action-based discipline), a 7-step
+  deal checklist per lead (REIPro 10-step workflow, simplified), lead notes,
+  cash-buyer list with deal matching, weekly KPI report, onboarding
+  checklist computed from real data, missed-call text-back templates,
+  first-reply time in the dashboard, chat action buttons that actually
+  navigate, and a working mobile menu. Price unchanged: $27/month.
+v2.4.0 (2026-12-01, competitor research, no live services added):
+speed-to-lead Day 0 instant-response draft on every new lead, 90-day
+nurture drafts (Day 21/30/60/90, opt-in), deal maths (MAO / ARV / repair
+estimate / offer range), a Today dashboard (hot leads, overdue follow-ups,
+today's appointments with 24h/1h reminders, stale leads), a pre-call /
+handoff brief per lead, and lead source attribution. Full findings in
+COMPETITOR-RESEARCH-2026-12-01.md. Price unchanged: $27/month.
+
+ChatGPT-like interface, chat first. Persistent SQLite storage with
+migrations, real user authentication and account isolation, server-enforced
+subscription limits, BANT scoring in backend code, Day 3/7/14 follow-up
+scheduler, appointment booking with overlap check, pipeline, knowledge
+base with citations, 24-connector framework (all honestly Not connected
+until genuinely implemented), Paystack subscription: USD $27/month = 2700 cents, verified
+transactions + signed webhooks only; no frontend success message
+grants Pro (see app/paystack.py).
+
+AI: built-in rule-based agent by default, labelled "Built-in agent".
+A live provider is used only when WAP_AI_PROVIDER and WAP_AI_API_KEY are
+set on the server (see app/ai.py); if the provider fails, chat falls
+back to the built-in agent and reports it. No key is ever in frontend
+code, in chat, or in the database.
 
 Demo only, stated honestly: no real money, no live provider OAuth, no
 real AI model, no background delivery of real messages (the scheduler
@@ -25,8 +59,10 @@ per-user isolation.
 Run:  ./run.sh   then open http://127.0.0.1:8000
 Test: python3 test_api.py   (starts the server on port 8001 with a fresh DB)
 """
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -38,12 +74,13 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.ai import BuiltinProvider, ai_status
+from app.ai import BuiltinProvider, LiveProvider, ai_status, get_live_provider
+from app import live as live_mod
 from app import integrations as integ
 from app import gmail as gmail_mod
 from app import paystack as paystack_mod
@@ -58,7 +95,7 @@ STATIC_DIR = BASE / "static"
 TRIAL_DAYS = 3
 FREE_LIMITS = {"replies": 5, "outreach": 2, "appointments": 0}
 PRO_PRICE = 27
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 9
 SESSION_DAYS = 30
 APPOINTMENT_MINUTES = 30
 # The 11 pipeline stages, preserved exactly. Stage changes are validated
@@ -71,7 +108,7 @@ PIPELINE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
 BOOKABLE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
                    "Follow-up required", "Appointment scheduled"]
 
-app = FastAPI(title="Wholesale AI Partners", version="2.3.1")
+app = FastAPI(title="Wholesale AI Partners", version="2.6.0")
 security = HTTPBearer(auto_error=False)
 
 # ---------------------------------------------------------------- database
@@ -267,6 +304,60 @@ def init_db():
         _add_column(conn, "subscriptions", "email_token TEXT")
         c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         conn.commit()
+    if version < 7:
+        # v7 (2026-12-01, competitor research): lead source attribution
+        # (the field competitors' guides call the most important lead
+        # field), plus deal maths inputs: ARV and repair estimate.
+        # All three are optional; existing leads keep working with NULLs.
+        _add_column(conn, "leads", "source TEXT")
+        _add_column(conn, "leads", "arv REAL")
+        _add_column(conn, "leads", "repair_estimate REAL")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
+    if version < 8:
+        # v8 (2026-12-01, competitor research round 2): every lead carries
+        # a next action with a due date (CarrotCRM / InvestorFuse action
+        # discipline: a lead with no next action is a lead nobody calls),
+        # a 7-step deal checklist (REIPro's 10-step workflow, simplified
+        # for a solo wholesaler), free-text notes per lead, and a cash-buyer
+        # list so a priced deal can be matched to buyers. All optional;
+        # existing leads keep working with NULLs / empty lists.
+        _add_column(conn, "leads", "next_action TEXT")
+        _add_column(conn, "leads", "next_action_due TEXT")
+        _add_column(conn, "leads", "checklist TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS lead_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, lead_id INTEGER NOT NULL REFERENCES leads(id),
+            user_id INTEGER REFERENCES users(id), text TEXT, created TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS buyers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id),
+            name TEXT, phone TEXT, email TEXT, city TEXT, max_price REAL,
+            notes TEXT, created TEXT)""")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
+    if version < 9:
+        # v9 (2026-12-01, v2.6.0 live providers in code): outbound message
+        # log (every SMS / WhatsApp send, real or test, recorded from the
+        # provider response, never claimed without it), marketing spend
+        # per lead source (for cost-per-contract), e-sign envelopes, and
+        # calendar sync state on appointments. All optional; existing
+        # rows keep working.
+        conn.execute("""CREATE TABLE IF NOT EXISTS outbound_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id),
+            provider TEXT, channel TEXT, to_address TEXT, body TEXT, status TEXT,
+            provider_message_id TEXT, lead_id INTEGER REFERENCES leads(id),
+            followup_id INTEGER REFERENCES followups(id), template_id TEXT, created TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS campaign_spend (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id),
+            source TEXT, amount_minor INTEGER, currency TEXT DEFAULT 'USD',
+            week_start TEXT, note TEXT, created TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS esign_envelopes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id),
+            lead_id INTEGER REFERENCES leads(id), provider TEXT, envelope_id TEXT,
+            status TEXT, document_name TEXT, signer_email TEXT, signing_url TEXT, created TEXT)""")
+        _add_column(conn, "appointments", "calendar_event_id TEXT")
+        _add_column(conn, "appointments", "calendar_sync TEXT")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
     conn.close()
 
 
@@ -460,6 +551,53 @@ def score_source(lead):
     return "manual" if lead.get("manual_score") is not None else "automatic"
 
 
+# ---------------------------------------------------------------- deal maths
+# Competitors (REsimpli Comp AI, Apex Vivus OfferAid, REI Reply) all
+# price a deal from ARV, repairs and a maximum allowable offer. WAP
+# already stored asking_price / estimated_value but never did the maths.
+# This is deterministic arithmetic only: no comps are invented, no
+# external data is fetched. ARV defaults to estimated_value, then to
+# asking_price. MAO uses the standard wholesaler 70% rule:
+#   MAO = ARV x 0.70 - repair estimate
+# The result is an estimate to check against real comps, never a final
+# offer. Returns None fields when there is no ARV to work from.
+def deal_math(lead):
+    try:
+        arv = float(lead.get("arv") or lead.get("estimated_value") or lead.get("asking_price") or 0) or None
+    except (TypeError, ValueError):
+        arv = None
+    try:
+        repairs = float(lead.get("repair_estimate") or 0)
+    except (TypeError, ValueError):
+        repairs = 0.0
+    try:
+        asking = float(lead.get("asking_price") or 0) or None
+    except (TypeError, ValueError):
+        asking = None
+    if not arv:
+        return {"arv": None, "repair_estimate": repairs, "asking_price": asking,
+                "mao": None, "offer_low": None, "offer_high": None,
+                "spread_vs_asking": None, "verdict": "cannot_calculate",
+                "note": "Add an ARV (or an estimated value) and a repair estimate to price this deal. No comps were invented."}
+    mao = round(arv * 0.70 - repairs)
+    offer_low = round(mao * 0.95)
+    offer_high = mao
+    spread = round(mao - asking) if asking is not None else None
+    if asking is None:
+        verdict = "no_asking_price"
+    elif asking <= mao:
+        verdict = "worth_an_offer"
+    elif asking <= arv * 0.85:
+        verdict = "negotiate_down"
+    else:
+        verdict = "overpriced_vs_mao"
+    return {"arv": arv, "repair_estimate": repairs, "asking_price": asking,
+            "mao": mao, "offer_low": offer_low, "offer_high": offer_high,
+            "spread_vs_asking": spread, "verdict": verdict,
+            "formula": "MAO = ARV x 0.70 - repair estimate (70% rule, estimate only)",
+            "note": "Estimate only. Check it against real comps before making an offer."}
+
+
 # ---------------------------------------------------------------- time zones
 def _user_tz(user):
     """The user's configured time zone (ZoneInfo); America/New_York default.
@@ -606,6 +744,9 @@ class LeadIn(BaseModel):
     price: str = ""
     asking_price: float | None = None
     estimated_value: float | None = None
+    arv: float | None = None
+    repair_estimate: float | None = None
+    source: str = ""
     decision_maker: str = "Yes"
     phone: str = ""
     email: str = ""
@@ -622,12 +763,17 @@ class LeadUpdate(BaseModel):
     price: str | None = None
     asking_price: float | None = None
     estimated_value: float | None = None
+    arv: float | None = None
+    repair_estimate: float | None = None
+    source: str | None = None
     decision_maker: str | None = None
     phone: str | None = None
     email: str | None = None
     channel: str | None = None
     stage: str | None = None
     opt_out: bool | None = None
+    next_action: str | None = None
+    next_action_due: str | None = None
 
 
 class ScoreIn(BaseModel):
@@ -645,6 +791,7 @@ class AppointmentIn(BaseModel):
 class FollowupSend(BaseModel):
     followup_id: int
     approve: bool = True
+    channel: str | None = None  # gmail (default) | sms | whatsapp
 
 
 class KeyIn(BaseModel):
@@ -711,7 +858,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": "2.3.1", "schema_version": SCHEMA_VERSION,
+    return {"ok": True, "version": "2.6.0", "schema_version": SCHEMA_VERSION,
             "ai": ai_status()}
 
 
@@ -1176,7 +1323,8 @@ def api_paystack_setup_info(user=Depends(get_current_user)):
 @app.get("/api/leads")
 def api_leads(user=Depends(get_current_user), sample: str | None = None,
               q: str | None = None, stage: str | None = None,
-              tier: str | None = None, needs_attention: bool = False):
+              tier: str | None = None, source: str | None = None,
+              needs_attention: bool = False):
     conn = db()
     sql = "SELECT * FROM leads WHERE user_id=?"
     args = [user["id"]]
@@ -1190,6 +1338,9 @@ def api_leads(user=Depends(get_current_user), sample: str | None = None,
     if tier:
         sql += " AND tier=?"
         args.append(tier)
+    if source:
+        sql += " AND source=?"
+        args.append(source)
     if q:
         sql += " AND (name LIKE ? OR property LIKE ? OR city LIKE ?)"
         args += [f"%{q}%"] * 3
@@ -1218,17 +1369,55 @@ def api_add_lead(body: LeadIn, user=Depends(get_current_user)):
     now = datetime.now().isoformat()
     cur = conn.execute(
         "INSERT INTO leads (user_id, name, property, city, motivation, timeline, condition, price,"
-        " asking_price, estimated_value, decision_maker, phone, email, channel, stage,"
+        " asking_price, estimated_value, arv, repair_estimate, source, decision_maker, phone, email, channel, stage,"
         " score, tier, sample, last_contact_at, created, updated)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New',NULL,NULL,0,?,?,?)",
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New',NULL,NULL,0,?,?,?)",
         (user["id"], body.name, body.property, body.city, body.motivation, body.timeline,
          body.condition, body.price, body.asking_price, body.estimated_value,
+         body.arv, body.repair_estimate, body.source,
          body.decision_maker, body.phone, body.email, body.channel, now, now, now))
-    conn.commit()
     lid = cur.lastrowid
+    # Speed-to-lead, Day 0: competitors answer in under 60 seconds; WAP
+    # cannot send a real SMS without a connected channel, so it creates
+    # the instant-response draft the moment the lead arrives, due now,
+    # for the user to approve. Cycle 0, so it never blocks the Day 3/7/14
+    # cycle-1 follow-ups or a next-cycle check (those only look at their
+    # own cycle). Draft only, no message is sent, no limit is consumed.
+    day0_text = (f"Hi {body.name}, thanks for reaching out about {body.property or 'your property'}. "
+                 "Are you looking for a cash offer? I can share a simple range, no pressure.")
+    conn.execute(
+        "INSERT OR IGNORE INTO followups (lead_id, user_id, day, cycle, text, channel, status,"
+        " scheduled_at, due_at, dedupe_key, created) VALUES (?,?,?,?,?,'demo','draft',?,?,?,?)",
+        (lid, user["id"], 0, 0, day0_text, now, now, f"{lid}:0:0", now))
+    conn.commit()
     conn.close()
     return {"ok": True, "id": lid, "sample": False,
-            "note": "Real lead created. It is not marked SAMPLE and is separate from demo data."}
+            "note": "Real lead created. It is not marked SAMPLE and is separate from demo data. "
+                    "A Day 0 instant-response draft was created, due now, for your approval."}
+
+
+@app.get("/api/leads/export")
+def api_export_leads(user=Depends(get_current_user)):
+    """CSV export of the user's leads, sample leads flagged SAMPLE so they
+    are never mistaken for real sellers in a spreadsheet. Registered
+    before /api/leads/{lead_id} so 'export' is not read as a lead id."""
+    conn = db()
+    rows = [lead_dict(r) for r in conn.execute(
+        "SELECT * FROM leads WHERE user_id=? ORDER BY id", (user["id"],))]
+    conn.close()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["name", "phone", "property", "city", "source", "stage",
+                "score", "tier", "asking_price", "arv", "repair_estimate",
+                "motivation", "timeline", "sample", "created"])
+    for l in rows:
+        w.writerow([l.get("name"), l.get("phone"), l.get("property"), l.get("city"),
+                    l.get("source"), l.get("stage"), l.get("score"), l.get("tier"),
+                    l.get("asking_price"), l.get("arv"), l.get("repair_estimate"),
+                    l.get("motivation"), l.get("timeline"),
+                    "SAMPLE" if l.get("sample") else "", l.get("created")])
+    return Response(content=buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=leads.csv"})
 
 
 @app.get("/api/leads/{lead_id}")
@@ -1418,6 +1607,493 @@ def api_pipeline(user=Depends(get_current_user)):
     return out
 
 
+# ---------------------------------------------------------------- dashboard / deal / brief
+# Competitor pattern (Follow Up Boss Smart Lists, REsimpli KPI dashboard,
+# Apex Vivus "Humphrey morning email", rkindl Monday report): one place
+# that answers "who do I call first today?" without opening five screens.
+def _dashboard_data(conn, user):
+    now = datetime.now()
+    leads = [lead_dict(r) for r in conn.execute(
+        "SELECT * FROM leads WHERE user_id=? ORDER BY score DESC", (user["id"],))]
+    real = [l for l in leads if not l.get("sample")]
+    followups = [dict(r) for r in conn.execute(
+        "SELECT f.*, l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id "
+        "WHERE f.user_id=? ORDER BY f.due_at", (user["id"],))]
+    overdue = [f for f in followups if f["status"] == "overdue"]
+    due = [f for f in followups if f["status"] == "due"]
+    appts = [dict(r) for r in conn.execute(
+        "SELECT a.*, l.name AS lead_name FROM appointments a JOIN leads l ON l.id=a.lead_id "
+        "WHERE a.user_id=? AND a.status='booked' ORDER BY a.start", (user["id"],))]
+    upcoming = []
+    for a in appts:
+        try:
+            start = datetime.fromisoformat(a["start"])
+        except (TypeError, ValueError):
+            continue
+        delta_h = (start - now).total_seconds() / 3600
+        if -1 <= delta_h <= 24:
+            a = dict(a)
+            a["reminder_24h"] = delta_h <= 24
+            a["reminder_1h"] = delta_h <= 1
+            a["hours_until"] = round(delta_h, 1)
+            upcoming.append(a)
+    stale = []
+    for l in real:
+        last = l.get("last_contact_at")
+        days = None
+        if last:
+            try:
+                days = (now - datetime.fromisoformat(last)).days
+            except ValueError:
+                days = None
+        if l.get("opt_out"):
+            continue
+        if days is None or days >= 9:
+            stale.append({**l, "days_since_contact": days})
+    hot = [l for l in real if l.get("tier") == "Hot" and not l.get("opt_out")]
+    # Action discipline (CarrotCRM): a real lead with no next action is a
+    # lead nobody is working. Sample leads are never in this list.
+    no_next = [l for l in real if not l.get("opt_out")
+               and not (l.get("next_action") or "").strip()]
+    # Speed to lead, honestly measured: minutes from a real lead being added
+    # to its first follow-up draft being created (the Day 0 draft). No
+    # follow-up yet means no first reply yet; those leads are not counted.
+    reply_minutes = []
+    for l in real:
+        try:
+            created = datetime.fromisoformat(l["created"])
+        except (TypeError, ValueError):
+            continue
+        first = conn.execute(
+            "SELECT created FROM followups WHERE lead_id=? ORDER BY created LIMIT 1",
+            (l["id"],)).fetchone()
+        if not first or not first["created"]:
+            continue
+        try:
+            mins = (datetime.fromisoformat(first["created"]) - created).total_seconds() / 60
+        except ValueError:
+            continue
+        if mins >= 0:
+            reply_minutes.append(mins)
+    avg_reply = round(sum(reply_minutes) / len(reply_minutes), 1) if reply_minutes else None
+    actions = []
+    for l in hot:
+        actions.append({"priority": 1, "type": "call_hot_lead", "lead_id": l["id"],
+                        "lead_name": l["name"], "reason": f"Hot ({l.get('score')}/100), no appointment yet" if l.get("stage") != "Appointment scheduled" else f"Hot ({l.get('score')}/100)"})
+    for f in overdue:
+        actions.append({"priority": 2, "type": "followup_overdue", "lead_id": f["lead_id"],
+                        "lead_name": f.get("lead_name"), "reason": f"Day {f['day']} follow-up overdue (cycle {f.get('cycle', 1)})"})
+    for a in upcoming:
+        actions.append({"priority": 2, "type": "appointment_soon", "lead_id": a["lead_id"],
+                        "lead_name": a.get("lead_name"), "reason": f"Appointment in {a['hours_until']}h ({a['start']})"})
+    for l in no_next[:10]:
+        actions.append({"priority": 2, "type": "no_next_action", "lead_id": l["id"],
+                        "lead_name": l["name"], "reason": "No next action set. Set one so this lead does not go cold."})
+    for l in stale[:10]:
+        actions.append({"priority": 3, "type": "stale_lead", "lead_id": l["id"],
+                        "lead_name": l["name"], "reason": f"No contact for {l.get('days_since_contact')} days" if l.get("days_since_contact") is not None else "Never contacted"})
+    actions.sort(key=lambda x: x["priority"])
+    return {"date": now.date().isoformat(), "counts": {
+                "total_leads": len(real), "sample_leads": len(leads) - len(real), "hot": len(hot),
+                "overdue_followups": len(overdue), "due_followups": len(due),
+                "appointments_next_24h": len(upcoming), "stale_leads": len(stale),
+                "no_next_action": len(no_next),
+                "avg_first_reply_minutes": avg_reply,
+                "first_reply_measured": len(reply_minutes)},
+            "hot_leads": hot, "overdue_followups": overdue, "due_followups": due,
+            "appointments_next_24h": upcoming, "stale_leads": stale,
+            "no_next_action_leads": no_next,
+            "avg_first_reply_minutes": avg_reply,
+            "next_actions": actions}
+
+
+@app.get("/api/dashboard/today")
+def api_dashboard_today(user=Depends(get_current_user)):
+    conn = db()
+    out = _dashboard_data(conn, user)
+    conn.close()
+    return out
+
+
+def _lead_brief(conn, user, lead):
+    score, tier, breakdown = score_lead_auto(lead)
+    if lead.get("manual_score") is not None:
+        score, tier = int(lead["manual_score"]), lead.get("tier") or tier
+    followups = [dict(r) for r in conn.execute(
+        "SELECT * FROM followups WHERE lead_id=? AND user_id=? AND status IN ('draft','approved','scheduled','due','overdue') ORDER BY due_at LIMIT 1",
+        (lead["id"], user["id"]))]
+    appts = [dict(r) for r in conn.execute(
+        "SELECT * FROM appointments WHERE lead_id=? AND user_id=? AND status='booked' ORDER BY start LIMIT 1",
+        (lead["id"], user["id"]))]
+    history = [dict(r) for r in conn.execute(
+        "SELECT * FROM lead_history WHERE lead_id=? ORDER BY id DESC LIMIT 5", (lead["id"],))]
+    deal = deal_math(lead)
+    if tier == "Hot":
+        next_step = "Call them now and book a time. Do not wait for a follow-up cycle."
+    elif tier == "Warm":
+        next_step = "Send a follow-up, do not push. Offer a simple offer range."
+    else:
+        next_step = "Put them in nurture (Day 21/30/60/90) and check back later."
+    return {"lead": lead_dict(lead), "score": score, "tier": tier,
+            "score_source": score_source(lead), "breakdown": breakdown,
+            "missing": breakdown.get("missing", []), "deal": deal,
+            "next_followup": followups[0] if followups else None,
+            "next_appointment": appts[0] if appts else None,
+            "recent_history": history, "next_step": next_step}
+
+
+@app.get("/api/leads/{lead_id}/deal")
+def api_lead_deal(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = deal_math(dict(row))
+    conn.close()
+    return {"lead_id": lead_id, **out}
+
+
+@app.get("/api/leads/{lead_id}/brief")
+def api_lead_brief(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = _lead_brief(conn, user, dict(row))
+    conn.close()
+    return out
+
+
+class HandoffIn(BaseModel):
+    note: str = ""
+    to: str = ""
+
+
+@app.post("/api/leads/{lead_id}/handoff")
+def api_lead_handoff(lead_id: int, body: HandoffIn, user=Depends(get_current_user)):
+    """Human handoff (competitors: live handoff, warm transfer, hot-lead
+    alert). Records who the lead is being handed to and why, with the
+    full brief attached, so the person taking over does not start cold.
+    The lead stage is not changed; the handoff is a recorded event."""
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    lead = dict(row)
+    brief = _lead_brief(conn, user, lead)
+    _history(conn, lead_id, user["id"], "handoff", lead.get("stage"), lead.get("stage"),
+             f"Handed off to {body.to or 'acquisitions rep'}. {body.note or ''} "
+             f"Score {brief['score']}/100 {brief['tier']}. Next step: {brief['next_step']}".strip())
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": lead_id, "handoff_to": body.to or "acquisitions rep",
+            "brief": brief,
+            "note": "Handoff recorded in lead history with the full brief. No message was sent automatically."}
+
+
+# ---------------------------------------------------------------- round 2: next action, checklist, notes, buyers, report
+# Round 2 sources: REIPro's 10-step workflow (a numbered checklist on every
+# lead, so nothing gets skipped), CarrotCRM's action discipline (every lead
+# always has a next action with a due date), Hey Rafi / SetSmart follow-up
+# cadence (Day 0, 1, 2, 4, 7, 10, 14, then monthly), and the SaaS
+# onboarding playbook (one aha moment, a 3-item checklist, no setup wall).
+DEAL_CHECKLIST_STEPS = [
+    "Contact the seller",
+    "Qualify (BANT: budget, authority, need, timeline)",
+    "Check the property condition",
+    "Price the deal (ARV, repairs, MAO)",
+    "Make the offer",
+    "Get the contract signed",
+    "Assign to a cash buyer",
+]
+
+# Missed-call text-back templates (Hey Rafi). Templates only: nothing is
+# sent from here. The first question is always low friction (the address),
+# never the price, and every template ends with a clear next step.
+TEXT_BACK_TEMPLATES = [
+    {"id": "standard", "name": "Standard direct response",
+     "text": "Hi, this is Wholesale AI Partners. Sorry I missed your call. Is this about a property you are thinking of selling? If so, what is the address?"},
+    {"id": "qualification", "name": "Qualification focus",
+     "text": "Hi, thanks for calling. I can help with your property. What is the address, and roughly what condition is it in? No pressure, just so I know how to help."},
+    {"id": "handoff", "name": "AI assistant handoff",
+     "text": "Hi, you reached my assistant. I am here now and I can help with your property. What is the address, and when is a good time for a quick 10 minute call?"},
+]
+
+
+def _checklist_done(lead):
+    try:
+        done = json.loads(lead.get("checklist") or "[]")
+    except (TypeError, ValueError):
+        done = []
+    return [i for i in done if isinstance(i, int) and 0 <= i < len(DEAL_CHECKLIST_STEPS)]
+
+
+@app.get("/api/onboarding")
+def api_onboarding(user=Depends(get_current_user)):
+    """Onboarding checklist, computed from the user's real data, never
+    faked. The aha moment is: the AI replies to a real seller lead.
+    Three steps only, as the onboarding playbook recommends."""
+    conn = db()
+    real = conn.execute(
+        "SELECT COUNT(*) n FROM leads WHERE user_id=? AND sample=0", (user["id"],)).fetchone()["n"]
+    priced = conn.execute(
+        "SELECT COUNT(*) n FROM leads WHERE user_id=? AND sample=0 AND arv IS NOT NULL",
+        (user["id"],)).fetchone()["n"]
+    booked = conn.execute(
+        "SELECT COUNT(*) n FROM appointments WHERE user_id=? AND status='booked'",
+        (user["id"],)).fetchone()["n"]
+    gmail = conn.execute(
+        "SELECT status FROM integrations WHERE id='gmail' AND user_id=?",
+        (user["id"],)).fetchone()
+    conn.close()
+    steps = [
+        {"id": "add_lead", "label": "Add your first real lead",
+         "done": real > 0, "detail": f"{real} real lead(s) added so far."},
+        {"id": "price_deal", "label": "Price your first deal (ARV and repairs)",
+         "done": priced > 0, "detail": f"{priced} real lead(s) priced so far."},
+        {"id": "book_appointment", "label": "Book your first appointment",
+         "done": booked > 0, "detail": f"{booked} appointment(s) booked so far."},
+        {"id": "connect_gmail", "label": "Connect Gmail (optional)",
+         "done": bool(gmail and gmail["status"] == "connected"),
+         "detail": "Optional. Chat works without it; Gmail lets the agent read and reply to seller emails."},
+    ]
+    done = sum(1 for s in steps if s["done"])
+    return {"steps": steps, "done": done, "total": len(steps),
+            "note": "Gmail is optional and never blocks the chat. Your leads stay visible even after the trial ends."}
+
+
+@app.get("/api/reports/weekly")
+def api_weekly_report(user=Depends(get_current_user)):
+    """Weekly KPI report (rkindl Monday report, REsimpli KPI dashboard,
+    InvestorFuse automated KPIs). Last 7 days, real leads only, sample
+    leads counted separately and never in the conversion numbers."""
+    conn = db()
+    now = datetime.now()
+    week_ago = (now - timedelta(days=7)).isoformat()
+    real = [lead_dict(r) for r in conn.execute(
+        "SELECT * FROM leads WHERE user_id=? AND sample=0", (user["id"],))]
+    new_week = [l for l in real if (l.get("created") or "") >= week_ago]
+    qualified = [l for l in real if l.get("stage") == "Qualified"]
+    appts = [dict(r) for r in conn.execute(
+        "SELECT * FROM appointments WHERE user_id=? AND created>=? AND status='booked'",
+        (user["id"], week_ago))]
+    sent = conn.execute(
+        "SELECT COUNT(*) n FROM followups WHERE user_id=? AND sent_at IS NOT NULL AND sent_at>=?",
+        (user["id"], week_ago)).fetchone()["n"]
+    due = conn.execute(
+        "SELECT COUNT(*) n FROM followups WHERE user_id=? AND status IN ('due','overdue')",
+        (user["id"],)).fetchone()["n"]
+    by_source = {}
+    for l in real:
+        by_source[l.get("source") or "No source recorded"] = by_source.get(l.get("source") or "No source recorded", 0) + 1
+    by_stage = {}
+    for l in real:
+        by_stage[l.get("stage") or "New"] = by_stage.get(l.get("stage") or "New", 0) + 1
+    # Cost per contract, by lead source / campaign (v2.6.0). A contract is
+    # a real lead in stage "Closed". Spend is ONLY what the user recorded
+    # with POST /api/reports/spend; no spend is ever assumed, and no
+    # marketing cost is invented. Without spend, cost_per_contract is
+    # null with a clear note. Amounts are in USD minor units (cents).
+    spend_rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM campaign_spend WHERE user_id=?", (user["id"],))]
+    spend_by_source: dict[str, int] = {}
+    for row in spend_rows:
+        spend_by_source[row["source"]] = spend_by_source.get(row["source"], 0) + int(row["amount_minor"] or 0)
+    contracts = [l for l in real if l.get("stage") == "Closed"]
+    contracts_7d = [l for l in contracts if (l.get("updated") or "") >= week_ago]
+    cost_by_source = {}
+    for src in sorted({(l.get("source") or "No source recorded") for l in real} | set(spend_by_source)):
+        src_leads = [l for l in real if (l.get("source") or "No source recorded") == src]
+        src_contracts = [l for l in contracts if (l.get("source") or "No source recorded") == src]
+        spend = spend_by_source.get(src, 0)
+        cpc = round(spend / len(src_contracts)) if src_contracts and spend else None
+        cost_by_source[src] = {"leads": len(src_leads), "contracts": len(src_contracts),
+                               "spend_minor": spend, "spend_usd": round(spend / 100, 2),
+                               "cost_per_contract_minor": cpc,
+                               "cost_per_contract_usd": round(cpc / 100, 2) if cpc is not None else None}
+    total_spend = sum(spend_by_source.values())
+    total_cpc = round(total_spend / len(contracts)) if contracts and total_spend else None
+    conn.close()
+    return {"week_start": (now - timedelta(days=7)).date().isoformat(),
+            "week_end": now.date().isoformat(),
+            "leads_added_7d": len(new_week), "total_real_leads": len(real),
+            "qualified": len(qualified), "appointments_booked_7d": len(appts),
+            "followups_sent_7d": sent, "followups_due_or_overdue": due,
+            "contracts_total": len(contracts), "contracts_7d": len(contracts_7d),
+            "marketing_spend_minor": total_spend, "marketing_spend_usd": round(total_spend / 100, 2),
+            "cost_per_contract_minor": total_cpc,
+            "cost_per_contract_usd": round(total_cpc / 100, 2) if total_cpc is not None else None,
+            "cost_per_contract_by_source": cost_by_source,
+            "by_source": by_source, "by_stage": by_stage,
+            "note": ("Sample leads are excluded from every number here. "
+                     "Cost per contract uses only recorded marketing spend "
+                     "(POST /api/reports/spend) divided by Closed leads per source; "
+                     "with no spend recorded it is null, never invented.")}
+
+
+@app.get("/api/followups/templates")
+def api_followup_templates(user=Depends(get_current_user)):
+    return {"templates": TEXT_BACK_TEMPLATES,
+            "note": "Templates only. Nothing is sent from here, and every template asks for the address first, never the price."}
+
+
+class NoteIn(BaseModel):
+    text: str
+
+
+@app.get("/api/leads/{lead_id}/notes")
+def api_lead_notes(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    if not _own_lead(conn, lead_id, user["id"]):
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM lead_notes WHERE lead_id=? AND user_id=? ORDER BY id",
+        (lead_id, user["id"]))]
+    conn.close()
+    return rows
+
+
+@app.post("/api/leads/{lead_id}/notes")
+def api_add_note(lead_id: int, body: NoteIn, user=Depends(get_current_user)):
+    if not body.text.strip():
+        raise HTTPException(400, "Note text is empty")
+    conn = db()
+    if not _own_lead(conn, lead_id, user["id"]):
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    cur = conn.execute(
+        "INSERT INTO lead_notes (lead_id, user_id, text, created) VALUES (?,?,?,?)",
+        (lead_id, user["id"], body.text.strip(), datetime.now().isoformat()))
+    _history(conn, lead_id, user["id"], "note", "", body.text.strip()[:80], "note added")
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": cur.lastrowid, "note": "Note saved on the lead timeline."}
+
+
+@app.get("/api/leads/{lead_id}/checklist")
+def api_get_checklist(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    done = _checklist_done(dict(row))
+    conn.close()
+    return {"steps": DEAL_CHECKLIST_STEPS, "done": done,
+            "done_count": len(done), "total": len(DEAL_CHECKLIST_STEPS)}
+
+
+class ChecklistIn(BaseModel):
+    step: int
+    done: bool = True
+
+
+@app.post("/api/leads/{lead_id}/checklist")
+def api_set_checklist(lead_id: int, body: ChecklistIn, user=Depends(get_current_user)):
+    if not 0 <= body.step < len(DEAL_CHECKLIST_STEPS):
+        raise HTTPException(400, f"Step must be 0 to {len(DEAL_CHECKLIST_STEPS) - 1}")
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    done = _checklist_done(dict(row))
+    if body.done and body.step not in done:
+        done.append(body.step)
+    if not body.done and body.step in done:
+        done.remove(body.step)
+    done.sort()
+    conn.execute("UPDATE leads SET checklist=?, updated=? WHERE id=?",
+                 (json.dumps(done), datetime.now().isoformat(), lead_id))
+    _history(conn, lead_id, user["id"], "checklist", "",
+             DEAL_CHECKLIST_STEPS[body.step], "marked done" if body.done else "marked not done")
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": lead_id, "done": done,
+            "done_count": len(done), "total": len(DEAL_CHECKLIST_STEPS)}
+
+
+class BuyerIn(BaseModel):
+    name: str
+    phone: str = ""
+    email: str = ""
+    city: str = ""
+    max_price: float | None = None
+    notes: str = ""
+
+
+@app.get("/api/buyers")
+def api_buyers(user=Depends(get_current_user)):
+    conn = db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM buyers WHERE user_id=? ORDER BY name", (user["id"],))]
+    conn.close()
+    return rows
+
+
+@app.post("/api/buyers")
+def api_add_buyer(body: BuyerIn, user=Depends(get_current_user)):
+    if not body.name.strip():
+        raise HTTPException(400, "Buyer name is empty")
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO buyers (user_id, name, phone, email, city, max_price, notes, created)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (user["id"], body.name.strip(), body.phone, body.email, body.city,
+         body.max_price, body.notes, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": cur.lastrowid, "name": body.name.strip()}
+
+
+@app.delete("/api/buyers/{buyer_id}")
+def api_delete_buyer(buyer_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = conn.execute("SELECT * FROM buyers WHERE id=? AND user_id=?",
+                       (buyer_id, user["id"])).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Buyer not found")
+    conn.execute("DELETE FROM buyers WHERE id=?", (buyer_id,))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "note": "Buyer removed."}
+
+
+@app.get("/api/leads/{lead_id}/buyers")
+def api_lead_buyers(lead_id: int, user=Depends(get_current_user)):
+    """Cash buyers who could take this deal: same city (if the buyer has
+    a city) and a max price at or above the deal's MAO, or above the
+    asking price when MAO cannot be calculated. A buyer with no city and
+    no max price matches every deal and is listed last."""
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    lead = dict(row)
+    deal = deal_math(lead)
+    price = deal.get("mao") or lead.get("asking_price")
+    buyers = [dict(r) for r in conn.execute(
+        "SELECT * FROM buyers WHERE user_id=? ORDER BY name", (user["id"],))]
+    conn.close()
+    matched, other = [], []
+    for b in buyers:
+        city_ok = (not (b.get("city") or "").strip()
+                   or (b["city"] or "").strip().lower() in (lead.get("city") or "").lower()
+                   or (lead.get("city") or "").lower() in (b["city"] or "").strip().lower())
+        price_ok = (b.get("max_price") is None or price is None
+                    or b["max_price"] >= price)
+        (matched if city_ok and price_ok else other).append(b)
+    return {"lead_id": lead_id, "deal_price": price, "matched": matched,
+            "other_buyers": other,
+            "note": "Matching uses the city and the MAO (or asking price when MAO cannot be calculated). It is a shortlist, not a guarantee a buyer will take the deal."}
+
+
 # ---------------------------------------------------------------- follow-ups
 FOLLOWUP_DRAFTS = {
     3: ("Hi {name}, just checking in. I saw your note about the house and I wanted to help, "
@@ -1469,6 +2145,54 @@ def api_gen_followups(lead_id: int, user=Depends(get_current_user)):
             (lead_id, user["id"], day, 1, text, base.isoformat(), due.isoformat(),
              dedupe, datetime.now().isoformat()))
         out.append({"id": cur.lastrowid, "day": day, "text": text,
+                    "status": "draft", "due_at": due.isoformat()})
+    conn.commit()
+    conn.close()
+    return out
+
+
+NURTURE_DRAFTS = {
+    21: ("Hi {name}, checking back in. A lot of sellers find the timing is right a few weeks later. "
+         "Would a quick 10-minute call this week help?"),
+    30: ("Hi {name}, it has been about a month. If you are still thinking about selling, "
+         "I can share a fresh, simple offer range, no pressure."),
+    60: ("Hi {name}, just keeping in touch. The market has moved a little since we last spoke. "
+         "Want me to check what your house could bring now?"),
+    90: ("Hi {name}, it has been 90 days. If the timing is better now, I am here. "
+         "Reply YES and I will call you, or reply NO and I will stop checking in."),
+}
+
+
+@app.post("/api/followups/nurture/{lead_id}")
+def api_gen_nurture(lead_id: int, user=Depends(get_current_user)):
+    """Long-term nurture, opt-in only (competitors nurture 90 days, and
+    most deals close between the 5th and 12th touch). Day 21/30/60/90
+    drafts, cycle 9 so they never collide with the Day 3/7/14 cycles.
+    Draft-first, approve before sending, opt-out blocked, duplicates
+    prevented by dedupe_key. The Day 3/7/14 cycle is untouched."""
+    conn = db()
+    lead = _own_lead(conn, lead_id, user["id"])
+    if not lead:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    if lead["opt_out"]:
+        conn.close()
+        raise HTTPException(409, "Lead has opted out. No follow-ups will be created.")
+    base = datetime.fromisoformat(lead["last_contact_at"]) if lead["last_contact_at"] \
+        else datetime.now()
+    out = []
+    for day, template in NURTURE_DRAFTS.items():
+        dedupe = f"{lead_id}:{day}:9"
+        if conn.execute("SELECT id FROM followups WHERE dedupe_key=?", (dedupe,)).fetchone():
+            continue
+        due = base + timedelta(days=day)
+        text = template.format(name=lead["name"])
+        cur = conn.execute(
+            "INSERT INTO followups (lead_id, user_id, day, cycle, text, channel, status,"
+            " scheduled_at, due_at, dedupe_key, created) VALUES (?,?,?,?,?,'demo','draft',?,?,?,?)",
+            (lead_id, user["id"], day, 9, text, base.isoformat(), due.isoformat(),
+             dedupe, datetime.now().isoformat()))
+        out.append({"id": cur.lastrowid, "day": day, "cycle": 9, "text": text,
                     "status": "draft", "due_at": due.isoformat()})
     conn.commit()
     conn.close()
@@ -1588,6 +2312,50 @@ def api_send_followup(body: FollowupSend, user=Depends(get_current_user)):
     if not row["approved"]:
         conn.close()
         raise HTTPException(409, "Approve this draft first. Draft-first workflow: no message is sent without approval.")
+    # SMS / WhatsApp channel (v2.6.0): draft-first, approved only,
+    # opt-out checked above, phone required. Delivery is recorded from
+    # the provider response (or the test transport); a failure is
+    # recorded as failed, never as sent, and does not consume outreach.
+    channel = (body.channel or "gmail").lower()
+    if channel in ("sms", "whatsapp"):
+        if not lead or not lead["phone"]:
+            conn.close()
+            raise HTTPException(400, "This lead has no phone number, so SMS / WhatsApp cannot be sent.")
+        sender = live_mod.send_sms if channel == "sms" else live_mod.send_whatsapp
+        configured = live_mod.twilio_is_configured() if channel == "sms" else live_mod.whatsapp_is_configured()
+        if not configured:
+            conn.close()
+            return JSONResponse({"ok": False, "status": "not_configured",
+                                 "delivery": "not_configured",
+                                 "setup_needed": live_mod.twilio_setup() if channel == "sms" else live_mod.whatsapp_setup(),
+                                 "note": "No real message was sent. Configure the provider on the server first."},
+                                status_code=501)
+        try:
+            result = sender(lead["phone"], row["text"])
+        except Exception as e:
+            conn.execute("UPDATE followups SET status='failed', delivery_status=? WHERE id=?",
+                         (f"{channel}_failed: {e}", body.followup_id))
+            conn.commit()
+            conn.close()
+            return JSONResponse({"ok": False, "status": "failed",
+                                 "delivery": f"{channel}_failed: {e}",
+                                 "note": "Send failed. The follow-up was NOT sent and your outreach limit was not used."},
+                                status_code=502)
+        mid = result["provider_message_id"]
+        test = result.get("test_mode", False)
+        delivery = f"{'test_' if test else ''}{channel}_sent:{mid}"
+        conn.execute("UPDATE followups SET status='sent', sent_at=?, delivery_status=?, channel=? WHERE id=?",
+                     (datetime.now().isoformat(), delivery, channel, body.followup_id))
+        live_mod.record_outbound(conn, user["id"], channel, channel, lead["phone"], row["text"],
+                                 "test_sent" if test else "sent", mid,
+                                 lead_id=lead["id"], followup_id=body.followup_id)
+        conn.commit()
+        conn.close()
+        bump_usage(user["id"], "outreach")
+        return {"ok": True, "status": "sent", "delivery": delivery, "channel": channel,
+                "to": lead["phone"], "test_mode": test,
+                "note": ("Test transport only: no real message was sent."
+                         if test else f"Sent by {channel}. Provider message id {mid}.")}
     # Real Gmail send, only when Gmail is connected AND the lead has an
     # email address. Delivery is recorded from Google's response; a
     # failure is recorded as failed, never as sent, and does not consume
@@ -1679,6 +2447,7 @@ def api_book(body: AppointmentIn, user=Depends(get_current_user)):
         " VALUES (?,?,?,?,?,?,?)",
         (body.lead_id, user["id"], start.isoformat(), end.isoformat(), body.mode, tz,
          datetime.now().isoformat()))
+    aid_new = cur.lastrowid
     old_stage = lead["stage"]
     if old_stage in BOOKABLE_STAGES and old_stage != "Appointment scheduled":
         conn.execute("UPDATE leads SET stage='Appointment scheduled', updated=? WHERE id=?",
@@ -1686,13 +2455,39 @@ def api_book(body: AppointmentIn, user=Depends(get_current_user)):
         _history(conn, body.lead_id, user["id"], "stage", old_stage,
                  "Appointment scheduled", "appointment booked")
     conn.commit()
-    aid = cur.lastrowid
+    aid = aid_new
+    # Google Calendar sync (v2.6.0): best effort only. A calendar failure
+    # never fails the booking itself; it is recorded on the appointment.
+    cal_sync = "internal_only"
+    cal_event = None
+    grow = conn.execute("SELECT status FROM integrations WHERE id='gmail' AND user_id=?",
+                        (user["id"],)).fetchone()
+    if grow and grow["status"] == "connected":
+        try:
+            ev = gmail_mod.create_calendar_event(
+                conn, user["id"],
+                f"Call: {lead['name']} - {lead['property'] or 'property'}",
+                start.isoformat(), end.isoformat(),
+                f"Wholesale AI Partners appointment with {lead['name']} ({lead['phone'] or 'no phone'}). "
+                f"Mode: {body.mode}.",
+                attendee_email=lead["email"] or None)
+            cal_event = ev["event_id"]
+            cal_sync = "test_synced" if ev.get("test_mode") else "synced"
+            conn.execute("UPDATE appointments SET calendar_event_id=?, calendar_sync=? WHERE id=?",
+                         (cal_event, cal_sync, aid))
+        except Exception as e:
+            cal_sync = f"calendar_failed: {e}"[:300]
+            conn.execute("UPDATE appointments SET calendar_sync=? WHERE id=?", (cal_sync, aid))
+    conn.commit()
     conn.close()
     bump_usage(user["id"], "appointments")
     return {"ok": True, "id": aid, "start": start.isoformat(), "end": end.isoformat(),
-            "timezone": tz, "sync": "internal_only",
-            "note": "Booked and stored internally. Not synced to an external calendar, "
-                    "because Google Calendar is not connected."}
+            "timezone": tz, "sync": cal_sync, "calendar_event_id": cal_event,
+            "note": ("Booked and synced to Google Calendar."
+                     if cal_sync in ("synced", "test_synced") else
+                     "Booked and stored internally. Not synced to an external calendar, "
+                     "because Google Calendar is not connected or the sync failed. "
+                     "Use POST /api/appointments/{id}/sync-calendar to retry.")}
 
 
 @app.post("/api/appointments/{aid}/reschedule")
@@ -1816,6 +2611,69 @@ def _rule_engine(text: str, context: dict) -> dict:
                 "\n\nWant me to draft a follow-up for the first one?"
         else:
             reply = "No hot leads yet. Want me to qualify a lead for you?"
+    elif "today" in low or "dashboard" in low or "what should i do" in low or "who do i call" in low:
+        dash = _dashboard_data(conn, user)
+        c = dash["counts"]
+        lines = [f"Today: {c['hot']} hot leads, {c['overdue_followups']} overdue follow-ups, "
+                 f"{c['due_followups']} due, {c['appointments_next_24h']} appointments in the next 24 hours, "
+                 f"{c['stale_leads']} stale leads."]
+        for a in dash["next_actions"][:6]:
+            lines.append(f"- {a['lead_name']}: {a['reason']}")
+        reply = "\n".join(lines)
+    elif "weekly" in low or "report" in low or "how did i do" in low or "how am i doing" in low:
+        # Same numbers as GET /api/reports/weekly, computed here from the
+        # same queries so chat and Reports never disagree.
+        conn2 = conn
+        now = datetime.now()
+        week_ago = (now - timedelta(days=7)).isoformat()
+        real = [lead_dict(r) for r in conn2.execute(
+            "SELECT * FROM leads WHERE user_id=? AND sample=0", (user["id"],))]
+        new_week = [l for l in real if (l.get("created") or "") >= week_ago]
+        qualified = [l for l in real if l.get("stage") == "Qualified"]
+        appts = [dict(r) for r in conn2.execute(
+            "SELECT * FROM appointments WHERE user_id=? AND created>=? AND status='booked'",
+            (user["id"], week_ago))]
+        reply = (f"Last 7 days: {len(new_week)} new real leads, {len(qualified)} qualified in total, "
+                 f"{len(appts)} appointments booked. {len(real)} real leads in total. "
+                 f"Sample leads are not counted. Open Reports in the sidebar for the full breakdown by source and stage.")
+    elif "onboarding" in low or "getting started" in low or "first steps" in low:
+        steps = []
+        real_n = conn.execute("SELECT COUNT(*) n FROM leads WHERE user_id=? AND sample=0", (user["id"],)).fetchone()["n"]
+        priced_n = conn.execute("SELECT COUNT(*) n FROM leads WHERE user_id=? AND sample=0 AND arv IS NOT NULL", (user["id"],)).fetchone()["n"]
+        booked_n = conn.execute("SELECT COUNT(*) n FROM appointments WHERE user_id=? AND status='booked'", (user["id"],)).fetchone()["n"]
+        steps.append(f"{'Done' if real_n else 'To do'}: add your first real lead ({real_n} so far).")
+        steps.append(f"{'Done' if priced_n else 'To do'}: price your first deal with an ARV and repairs ({priced_n} so far).")
+        steps.append(f"{'Done' if booked_n else 'To do'}: book your first appointment ({booked_n} so far).")
+        reply = "Getting started, in 3 steps:\n" + "\n".join(steps) + "\n\nGmail is optional and never blocks the chat."
+    elif "buyer" in low or "cash buyer" in low or "dispo" in low:
+        buyers = [dict(r) for r in conn.execute(
+            "SELECT * FROM buyers WHERE user_id=? ORDER BY name", (user["id"],))]
+        if not buyers:
+            reply = ("You have no cash buyers saved yet. Add one from Buyers in the sidebar, "
+                     "with their city and the highest price they will pay, and I can match them to a priced deal.")
+        else:
+            lines = [f"{b['name']} - {b.get('city') or 'any city'} - up to ${b['max_price']:,.0f}" if b.get("max_price") else f"{b['name']} - {b.get('city') or 'any city'} - no price limit" for b in buyers]
+            reply = "Your cash buyers:\n" + "\n".join(lines)
+        actions = [{"label": "Open Buyers", "action": "buyers"}]
+    elif "deal" in low or "mao" in low or "offer" in low:
+        row = conn.execute(
+            "SELECT * FROM leads WHERE user_id=? AND tier='Hot' ORDER BY score DESC",
+            (user["id"],)).fetchone()
+        if not row:
+            row = conn.execute("SELECT * FROM leads WHERE user_id=? ORDER BY score DESC",
+                               (user["id"],)).fetchone()
+        if not row:
+            reply = "You have no leads yet. Add a lead with an ARV and a repair estimate, then I can price the deal."
+        else:
+            lead = dict(row)
+            d = deal_math(lead)
+            if d["mao"] is None:
+                reply = (f"{lead['name']}: I cannot price this deal yet. {d['note']}")
+            else:
+                reply = (f"{lead['name']} - {lead['property']}, {lead['city']}\n"
+                         f"ARV ${d['arv']:,.0f}, repairs ${d['repair_estimate']:,.0f}, asking ${d['asking_price']:,.0f} "
+                         f"so MAO is ${d['mao']:,.0f} ({d['formula']}). Offer range ${d['offer_low']:,.0f} to ${d['offer_high']:,.0f}. "
+                         f"Verdict: {d['verdict']}. {d['note']}")
     elif "qualify" in low:
         row = conn.execute(
             "SELECT * FROM leads WHERE user_id=? AND score IS NULL ORDER BY id LIMIT 1",
@@ -1922,8 +2780,21 @@ def api_chat(body: ChatIn, user=Depends(get_current_user)):
                  " VALUES (?,?,?,?,?,?)",
                  (conv_id, body.conversation, user["id"], "user", text, datetime.now().isoformat()))
     conn.commit()
-    provider = BuiltinProvider(_rule_engine)
-    result = provider.generate(user_text=text, context={"conn": conn, "user": user})
+    # Live AI first when configured (or in test mode); the built-in
+    # rule-based agent is always the fallback. A live failure never
+    # breaks chat: it falls back and reports live_ai_error.
+    live_provider = get_live_provider()
+    live_error = None
+    agent_label = "Built-in agent"
+    if live_provider is not None:
+        try:
+            result = live_provider.generate(user_text=text, context={"conn": conn, "user": user})
+            agent_label = "Live AI (test mode)" if getattr(live_provider, "test_mode", False) else f"Live AI ({live_provider.provider})"
+        except Exception as e:
+            live_error = str(e)[:300]
+            result = BuiltinProvider(_rule_engine).generate(user_text=text, context={"conn": conn, "user": user})
+    else:
+        result = BuiltinProvider(_rule_engine).generate(user_text=text, context={"conn": conn, "user": user})
     conn.execute("INSERT INTO messages (conversation_id, conversation, user_id, role, text, created)"
                  " VALUES (?,?,?,?,?,?)",
                  (conv_id, body.conversation, user["id"], "assistant", result["reply"],
@@ -1933,10 +2804,14 @@ def api_chat(body: ChatIn, user=Depends(get_current_user)):
     conn.commit()
     conn.close()
     bump_usage(user["id"], "replies")
-    return {"reply": result["reply"], "actions": result.get("actions", []),
+    out = {"reply": result["reply"], "actions": result.get("actions", []),
             "citations": result.get("citations", []),
-            "conversation_id": conv_id, "agent": "Built-in agent",
+            "conversation_id": conv_id, "agent": agent_label,
             "usage": today_usage(user["id"]), "plan": plan_state(user)}
+    if live_error:
+        out["live_ai_error"] = live_error
+        out["note"] = "Live AI failed, so the built-in agent answered instead."
+    return out
 
 
 # ---------------------------------------------------------------- knowledge base
@@ -1982,6 +2857,329 @@ def api_del_kb(kid: int, user=Depends(get_current_user)):
     conn.commit()
     conn.close()
     return {"ok": True, "id": kid}
+
+
+
+# ---------------------------------------------------------------- v2.6.0 live providers: messaging, calendar, property, e-sign, spend
+class SmsIn(BaseModel):
+    lead_id: int
+    body: str = ""
+    template_id: str | None = None
+    approve: bool = False
+
+
+class WhatsappIn(BaseModel):
+    lead_id: int
+    body: str = ""
+    template_id: str | None = None
+    approve: bool = False
+
+
+class MissedCallIn(BaseModel):
+    lead_id: int
+    template_id: str = "standard"
+    approve: bool = False
+
+
+class SpendIn(BaseModel):
+    source: str
+    amount_minor: int
+    week_start: str = ""
+    note: str = ""
+
+
+class EsignIn(BaseModel):
+    document_name: str = "Purchase agreement"
+    signer_email: str = ""
+    signer_name: str = ""
+    approve: bool = False
+
+
+def _send_direct_message(conn, user, lead, channel: str, body: str, template_id: str | None,
+                         followup_id: int | None = None):
+    """Shared draft-first send for direct SMS / WhatsApp messages."""
+    if lead["opt_out"]:
+        raise HTTPException(409, "Lead has opted out. Message was not sent.")
+    if not body.strip():
+        raise HTTPException(400, "Message body is empty.")
+    if not lead["phone"]:
+        raise HTTPException(400, "This lead has no phone number.")
+    configured = live_mod.twilio_is_configured() if channel == "sms" else live_mod.whatsapp_is_configured()
+    if not configured:
+        return JSONResponse({"ok": False, "status": "not_configured", "delivery": "not_configured",
+                             "setup_needed": live_mod.twilio_setup() if channel == "sms" else live_mod.whatsapp_setup(),
+                             "note": "No real message was sent. Configure the provider on the server first."},
+                            status_code=501)
+    sender = live_mod.send_sms if channel == "sms" else live_mod.send_whatsapp
+    try:
+        result = sender(lead["phone"], body)
+    except Exception as e:
+        live_mod.record_outbound(conn, user["id"], channel, channel, lead["phone"], body,
+                                 "failed", None, lead_id=lead["id"], followup_id=followup_id,
+                                 template_id=template_id)
+        return JSONResponse({"ok": False, "status": "failed", "delivery": f"{channel}_failed: {e}",
+                             "note": "Send failed. The message was NOT sent and your outreach limit was not used."},
+                            status_code=502)
+    mid = result["provider_message_id"]
+    test = result.get("test_mode", False)
+    live_mod.record_outbound(conn, user["id"], channel, channel, lead["phone"], body,
+                             "test_sent" if test else "sent", mid,
+                             lead_id=lead["id"], followup_id=followup_id, template_id=template_id)
+    bump_usage(user["id"], "outreach")
+    return {"ok": True, "status": "sent", "delivery": f"{'test_' if test else ''}{channel}_sent:{mid}",
+            "channel": channel, "to": lead["phone"], "test_mode": test,
+            "note": ("Test transport only: no real message was sent."
+                     if test else f"Sent by {channel}. Provider message id {mid}.")}
+
+
+@app.get("/api/live/status")
+def api_live_status(user=Depends(get_current_user)):
+    return {"ai": ai_status(), **live_mod.live_status(),
+            "calendar": {"configured": gmail_mod.is_configured(),
+                         "scopes": gmail_mod.SCOPES,
+                         "setup_needed": None if gmail_mod.is_configured() else gmail_mod.setup_steps()}}
+
+
+@app.post("/api/messaging/sms")
+def api_send_sms(body: SmsIn, user=Depends(get_current_user)):
+    if not body.approve:
+        return {"ok": False, "note": "Not sent. Draft kept. Set approve=true to send."}
+    if limit_hit(user, "outreach"):
+        return JSONResponse({"ok": False, "paywall": True, "message": paywall_message(user, "outreach")}, status_code=402)
+    conn = db()
+    lead = _own_lead(conn, body.lead_id, user["id"])
+    if not lead:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = _send_direct_message(conn, user, dict(lead), "sms", body.body, body.template_id)
+    conn.close()
+    return out
+
+
+@app.post("/api/messaging/whatsapp")
+def api_send_whatsapp(body: WhatsappIn, user=Depends(get_current_user)):
+    if not body.approve:
+        return {"ok": False, "note": "Not sent. Draft kept. Set approve=true to send."}
+    if limit_hit(user, "outreach"):
+        return JSONResponse({"ok": False, "paywall": True, "message": paywall_message(user, "outreach")}, status_code=402)
+    conn = db()
+    lead = _own_lead(conn, body.lead_id, user["id"])
+    if not lead:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = _send_direct_message(conn, user, dict(lead), "whatsapp", body.body, body.template_id)
+    conn.close()
+    return out
+
+
+@app.post("/api/messaging/missed-call")
+def api_missed_call(body: MissedCallIn, user=Depends(get_current_user)):
+    """Missed-call text-back (v2.5.0 templates, v2.6.0 delivery). Draft-first:
+    approve=true is required, the lead must have a phone and must not have
+    opted out. Sends by SMS, the channel missed calls expect."""
+    if not body.approve:
+        return {"ok": False, "note": "Not sent. Draft kept. Set approve=true to send."}
+    if limit_hit(user, "outreach"):
+        return JSONResponse({"ok": False, "paywall": True, "message": paywall_message(user, "outreach")}, status_code=402)
+    template = next((t for t in TEXT_BACK_TEMPLATES if t["id"] == body.template_id), None)
+    if not template:
+        raise HTTPException(400, f"Unknown template '{body.template_id}'. Use one of: standard, qualification, handoff.")
+    conn = db()
+    lead = _own_lead(conn, body.lead_id, user["id"])
+    if not lead:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    out = _send_direct_message(conn, user, dict(lead), "sms", template["text"], template["id"])
+    conn.close()
+    if isinstance(out, dict):
+        out["template_id"] = template["id"]
+    return out
+
+
+@app.get("/api/outbound")
+def api_outbound(user=Depends(get_current_user)):
+    conn = db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, provider, channel, to_address, body, status, provider_message_id, "
+        "lead_id, followup_id, template_id, created FROM outbound_messages "
+        "WHERE user_id=? ORDER BY id DESC LIMIT 100", (user["id"],))]
+    conn.close()
+    return rows
+
+
+@app.post("/api/messaging/opt-out")
+def api_messaging_opt_out(body: dict, user=Depends(get_current_user)):
+    lead_id = body.get("lead_id")
+    conn = db()
+    lead = _own_lead(conn, lead_id, user["id"]) if isinstance(lead_id, int) else None
+    if not lead:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    conn.execute("UPDATE leads SET opt_out=1, updated=? WHERE id=?", (datetime.now().isoformat(), lead_id))
+    _history(conn, lead_id, user["id"], "opt_out", "0", "1", "opted out of SMS / WhatsApp (STOP or user request)")
+    conn.commit()
+    conn.close()
+    return {"ok": True, "lead_id": lead_id, "opt_out": True,
+            "note": "This lead will never receive SMS or WhatsApp from this app again."}
+
+
+@app.post("/api/reports/spend")
+def api_record_spend(body: SpendIn, user=Depends(get_current_user)):
+    """Record marketing spend for a lead source, in USD cents. This is
+    the only spend the cost-per-contract report ever uses; nothing is
+    assumed or invented."""
+    if not body.source.strip() or body.amount_minor < 0:
+        raise HTTPException(400, "A source name and a non-negative amount in cents are required.")
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO campaign_spend (user_id, source, amount_minor, currency, week_start, note, created) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (user["id"], body.source.strip(), body.amount_minor, "USD",
+         body.week_start or date.today().isoformat(), body.note, datetime.now().isoformat()))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": cur.lastrowid, "source": body.source.strip(),
+            "amount_minor": body.amount_minor, "amount_usd": round(body.amount_minor / 100, 2)}
+
+
+@app.get("/api/reports/spend")
+def api_list_spend(user=Depends(get_current_user)):
+    conn = db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM campaign_spend WHERE user_id=? ORDER BY id DESC", (user["id"],))]
+    conn.close()
+    return rows
+
+
+@app.get("/api/leads/{lead_id}/property-estimate")
+def api_property_estimate(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    lead = dict(row)
+    est = live_mod.property_estimate(lead.get("property") or "", lead.get("city") or "",
+                                     arv=lead.get("arv"), repair_estimate=lead.get("repair_estimate"))
+    deal = deal_math(lead)
+    conn.close()
+    return {"lead_id": lead_id, "property": lead.get("property"), "city": lead.get("city"),
+            "estimate": est, "deal": deal,
+            "note": "Estimate only. No comps are invented; without a configured property provider, comps=[] and the ARV is the lead's own figure."}
+
+
+@app.post("/api/leads/{lead_id}/esign")
+def api_esign_create(lead_id: int, body: EsignIn, user=Depends(get_current_user)):
+    if not body.approve:
+        return {"ok": False, "note": "Not sent. Draft kept. Set approve=true to send for signing."}
+    conn = db()
+    row = _own_lead(conn, lead_id, user["id"])
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    lead = dict(row)
+    signer = body.signer_email or lead.get("email") or ""
+    if "@" not in signer:
+        conn.close()
+        raise HTTPException(400, "A signer email is required (in the request or on the lead).")
+    if not live_mod.esign_is_configured():
+        conn.close()
+        return JSONResponse({"ok": False, "status": "not_configured", "delivery": "not_configured",
+                             "setup_needed": live_mod.esign_setup(),
+                             "note": "No envelope was created. Configure an e-sign provider on the server first."},
+                            status_code=501)
+    try:
+        result = live_mod.create_esign_envelope(body.document_name, signer, body.signer_name or lead.get("name") or "")
+    except Exception as e:
+        conn.close()
+        return JSONResponse({"ok": False, "status": "failed", "error": str(e)[:300],
+                             "note": "No envelope was created."}, status_code=502)
+    cur = conn.execute(
+        "INSERT INTO esign_envelopes (user_id, lead_id, provider, envelope_id, status, document_name, signer_email, signing_url, created) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (user["id"], lead_id, result.get("provider"), result["envelope_id"], result.get("status", "sent"),
+         body.document_name, signer, result.get("signing_url"), datetime.now().isoformat()))
+    _history(conn, lead_id, user["id"], "esign", "", result["envelope_id"], f"E-sign envelope sent for {body.document_name}")
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": cur.lastrowid, "envelope_id": result["envelope_id"],
+            "signing_url": result.get("signing_url"), "status": result.get("status", "sent"),
+            "test_mode": result.get("test_mode", False),
+            "note": ("Test envelope only: no real document was sent for signing."
+                     if result.get("test_mode") else "Envelope created with the e-sign provider.")}
+
+
+@app.get("/api/leads/{lead_id}/esign")
+def api_esign_list(lead_id: int, user=Depends(get_current_user)):
+    conn = db()
+    if not _own_lead(conn, lead_id, user["id"]):
+        conn.close()
+        raise HTTPException(404, "Lead not found")
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM esign_envelopes WHERE lead_id=? AND user_id=? ORDER BY id DESC",
+        (lead_id, user["id"]))]
+    conn.close()
+    return rows
+
+
+@app.get("/api/integrations/calendar/status")
+def api_calendar_status(user=Depends(get_current_user)):
+    row = _gmail_status_row(user["id"])
+    return {"id": "google_calendar", "name": "Google Calendar",
+            "gmail_status": (row or {}).get("status", "not_connected"),
+            "scopes": gmail_mod.SCOPES,
+            "configured": gmail_mod.is_configured(),
+            "setup_needed": None if gmail_mod.is_configured() else gmail_mod.setup_steps(),
+            "note": ("Calendar sync reuses the Gmail OAuth connection and needs the "
+                     "calendar.events scope; a Gmail connection made before v2.6.0 must "
+                     "reconnect to grant it." if gmail_mod.is_configured() else
+                     "Google OAuth client not configured on this server. See setup steps.")}
+
+
+@app.post("/api/appointments/{aid}/sync-calendar")
+def api_sync_calendar(aid: int, user=Depends(get_current_user)):
+    conn = db()
+    row = conn.execute("SELECT * FROM appointments WHERE id=? AND user_id=?", (aid, user["id"])).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Appointment not found")
+    if row["status"] == "cancelled":
+        conn.close()
+        raise HTTPException(409, "A cancelled appointment cannot be synced to a calendar.")
+    if row["calendar_event_id"]:
+        conn.close()
+        return {"ok": True, "id": aid, "calendar_event_id": row["calendar_event_id"],
+                "sync": row["calendar_sync"] or "synced",
+                "note": "Already synced to Google Calendar."}
+    grow = conn.execute("SELECT status FROM integrations WHERE id='gmail' AND user_id=?",
+                        (user["id"],)).fetchone()
+    if not grow or grow["status"] != "connected":
+        conn.close()
+        return JSONResponse({"ok": False, "sync": "internal_only",
+                             "note": "Google Calendar is not connected. Connect Gmail first, then retry."},
+                            status_code=501)
+    lead = conn.execute("SELECT * FROM leads WHERE id=?", (row["lead_id"],)).fetchone()
+    try:
+        ev = gmail_mod.create_calendar_event(
+            conn, user["id"],
+            f"Call: {lead['name']} - {lead['property'] or 'property'}",
+            row["start"], row["end"],
+            f"Wholesale AI Partners appointment with {lead['name']}.",
+            attendee_email=lead["email"] or None)
+    except Exception as e:
+        conn.execute("UPDATE appointments SET calendar_sync=? WHERE id=?", (f"calendar_failed: {e}"[:300], aid))
+        conn.commit()
+        conn.close()
+        return JSONResponse({"ok": False, "sync": "calendar_failed", "error": str(e)[:300],
+                             "note": "Calendar sync failed. The appointment is still booked internally."},
+                            status_code=502)
+    sync = "test_synced" if ev.get("test_mode") else "synced"
+    conn.execute("UPDATE appointments SET calendar_event_id=?, calendar_sync=? WHERE id=?",
+                 (ev["event_id"], sync, aid))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": aid, "calendar_event_id": ev["event_id"], "sync": sync,
+            "note": "Synced to Google Calendar." if sync == "synced" else "Test transport only: no real calendar event was created."}
 
 
 # ---------------------------------------------------------------- Gmail (Phase 3)

@@ -61,13 +61,17 @@ GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 PROFILE_URL = GMAIL_API + "/profile"
 
 # Full scope URLs (Google's documented scopes). gmail.readonly + gmail.send
-# are what this phase needs; calendar.readonly is included now so the
-# Google Calendar phase reuses the same consent, it is not used yet.
+# are what Gmail needs; calendar.readonly + calendar.events are what
+# Google Calendar sync needs (v2.6.0): free/busy read and event create.
+# Note: adding calendar.events changes the OAuth consent, so a user who
+# connected Gmail before v2.6.0 must reconnect to grant the new scope.
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/calendar.readonly",
+    "https://www.googleapis.com/auth/calendar.events",
 ]
+CALENDAR_API = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 
 DESIGNATED_ACCOUNT = "isaiahadebayo53@gmail.com"
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8000/api/integrations/gmail/callback"
@@ -365,6 +369,29 @@ def send_email(conn, user_id: int, to: str, subject: str, body: str) -> dict:
     except Exception as e:
         _mark_sync(conn, user_id, ok=False, error=str(e))
         raise
+
+
+def create_calendar_event(conn, user_id: int, summary: str, start_iso: str,
+                          end_iso: str, description: str = "",
+                          attendee_email: str | None = None) -> dict:
+    """Create a Google Calendar event with the stored Gmail OAuth tokens.
+    Returns {"event_id": str}. In test mode (WAP_GMAIL_TEST_TRANSPORT=1
+    or WAP_CALENDAR_TEST_TRANSPORT=1) returns a canned test event id
+    with no network call. Raises RuntimeError when Gmail is not
+    connected or Google rejects the event; callers must record that
+    as not synced, never as synced."""
+    if os.environ.get("WAP_CALENDAR_TEST_TRANSPORT") == "1" or _test_mode():
+        return {"event_id": "test-event-000000000000000000000001",
+                "test_mode": True, "html_link": "https://example.invalid/calendar/test-event-1"}
+    token, _ = _valid_access_token(conn, user_id)
+    payload = {"summary": summary, "description": description,
+               "start": {"dateTime": start_iso}, "end": {"dateTime": end_iso}}
+    if attendee_email:
+        payload["attendees"] = [{"email": attendee_email}]
+    out = _http_post_gmail(CALENDAR_API, token, payload)
+    if "id" not in out:
+        raise RuntimeError(f"Google Calendar did not return an event id: {str(out)[:300]}")
+    return {"event_id": out["id"], "html_link": out.get("htmlLink")}
 
 
 def _account(conn, user_id: int) -> str | None:

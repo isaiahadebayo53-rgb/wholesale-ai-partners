@@ -28,12 +28,15 @@ CONNECTORS = [
     ("google_calendar", "Google Calendar", "Check when you are free and book seller calls", "oauth",
      ["calendar.freebusy", "calendar.events"],
      "Google Cloud project with Calendar API enabled and an OAuth client, "
-     "same project as Gmail.",
+     "same project as Gmail. Implemented in code (v2.6.0): appointments sync "
+     "to Google Calendar with the Gmail OAuth tokens; the consent now "
+     "requests calendar.events, so a pre-v2.6.0 Gmail connection must reconnect.",
      None),
     ("whatsapp", "WhatsApp Business", "Message sellers on WhatsApp", "oauth",
      ["whatsapp_business_messaging", "whatsapp_business_management"],
      "Meta Business account, WhatsApp Business app, phone number ID, "
-     "and a permanent access token from Meta.",
+     "and a permanent access token from Meta. Implemented in code (v2.6.0): "
+     "POST /api/messaging/whatsapp, env WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID.",
      None),
     ("facebook", "Facebook", "Post and reply on your Page", "oauth",
      ["pages_show_list", "pages_manage_posts", "pages_manage_engagement"],
@@ -102,7 +105,9 @@ CONNECTORS = [
      None),
     ("twilio", "Twilio", "Send SMS", "api_key",
      ["sms.send"],
-     "Twilio account SID, auth token and a sender number (server side only).",
+     "Twilio account SID, auth token and a sender number (server side only). "
+     "Implemented in code (v2.6.0): POST /api/messaging/sms and missed-call "
+     "text-back, env TWILIO_SID / TWILIO_TOKEN / TWILIO_NUMBER.",
      None),
     ("sendgrid", "SendGrid", "Send email", "api_key",
      ["mail.send"],
@@ -118,11 +123,14 @@ CONNECTORS = [
      None),
     ("zillow", "Zillow / property data", "Property values and comps", "api_key",
      ["property.read"],
-     "Zillow Bridge API access (approval required).",
+     "Zillow Bridge API access (approval required). Implemented in code (v2.6.0) "
+     "as a provider interface only: env WAP_PROPERTY_PROVIDER / WAP_PROPERTY_API_KEY / "
+     "WAP_PROPERTY_BASE_URL; without a provider, estimates are estimate-only and no comps are invented.",
      None),
     ("realtor", "Realtor / property data", "Property listings and values", "api_key",
      ["property.read"],
-     "Realtor / RapidAPI key (server side only).",
+     "Realtor / RapidAPI key (server side only). Implemented in code (v2.6.0) "
+     "as a provider interface only, same env as Zillow above; without a provider, no comps are invented.",
      None),
 ]
 
