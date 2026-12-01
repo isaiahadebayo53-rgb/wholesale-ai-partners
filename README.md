@@ -1,4 +1,4 @@
-# Wholesale AI Partners — Python version (v2.2, production foundation, Phase 3 Gmail)
+# Wholesale AI Partners — Python version (v2.6.0, live providers in code, 2026-12-01)
 
 A working Python + FastAPI build of Wholesale AI Partners, from the master
 prompt at `~/workspace/client-acquisition/wholesale-ai-partners-master-prompt.md`
@@ -98,6 +98,89 @@ All five known defects from the feature inventory, tested in `test_api.py`
 Schema v3 migrates a v2 database in place (adds `cancel_reason` /
 `cancelled_at` to appointments, keeps all rows). Verified on a genuine
 v2 database.
+## What v2.6 added (2026-12-01, live providers implemented in code, no live keys set)
+
+The user asked to "implement it all now". Everything that can be done
+in code, without a live key, without paying, and without signing in,
+is now in code. Nothing here sends a real message, makes a real call,
+creates a real calendar event, or signs a real document until live
+credentials are set as server environment variables by the owner.
+
+- **Live AI (app/ai.py).** Provider-agnostic client for OpenAI,
+  Anthropic / Claude, Gemini, and any OpenAI-compatible endpoint
+  (WAP_AI_PROVIDER, WAP_AI_API_KEY, WAP_AI_MODEL, WAP_AI_BASE_URL,
+  server env only). Chat tries the live provider first and always
+  falls back to the built-in rule-based agent on error, reporting
+  `live_ai_error`. A clearly labelled test transport
+  (WAP_AI_TEST_TRANSPORT=1) returns a canned test reply with no
+  network call. The key is never logged, returned, or stored.
+- **Twilio SMS (app/live.py).** `POST /api/messaging/sms` and
+  `POST /api/messaging/missed-call` (the 3 v2.5.0 templates),
+  draft-first (approve=true required), opt-out checked, delivery
+  recorded from Twilio's response in the new `outbound_messages`
+  table. Env: TWILIO_SID / TWILIO_TOKEN / TWILIO_NUMBER. US SMS
+  needs 10DLC registration; STOP must mark the lead opt_out.
+- **WhatsApp Cloud API (app/live.py).** `POST /api/messaging/whatsapp`,
+  same draft-first / opt-out / recorded-delivery contract.
+  Env: WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID. Plain text works
+  inside the 24-hour window; outside it an approved Meta template
+  is required.
+- **Follow-up send by channel.** `POST /api/followups/send` now
+  accepts `channel: sms | whatsapp` (default gmail). Approved,
+  opt-out-checked, delivery recorded from the provider.
+- **Google Calendar sync (app/gmail.py).** Appointments now attempt
+  a Calendar sync on booking (best effort, a sync failure never
+  fails the booking) and `POST /api/appointments/{id}/sync-calendar`
+  retries it. The OAuth consent now requests `calendar.events` as
+  well as `calendar.readonly`, so a Gmail connection made before
+  v2.6.0 must reconnect to grant it. Status:
+  `GET /api/integrations/calendar/status`.
+- **Property data / comps (app/live.py).** Provider interface
+  (WAP_PROPERTY_PROVIDER / WAP_PROPERTY_API_KEY /
+  WAP_PROPERTY_BASE_URL). `GET /api/leads/{id}/property-estimate`
+  returns ARV + comps + deal maths. Without a provider, comps=[]
+  and the ARV is the lead's own figure, with a clear note. No comps
+  are ever invented.
+- **E-signature (app/live.py).** Provider interface
+  (WAP_ESIGN_PROVIDER / WAP_ESIGN_API_KEY / WAP_ESIGN_BASE_URL).
+  `POST /api/leads/{id}/esign` (approve=true required) creates an
+  envelope and records it in `esign_envelopes`; without a provider
+  it returns 501, draft only.
+- **Cost per contract (weekly report).** `POST /api/reports/spend`
+  records marketing spend per source in USD cents (the only spend
+  the report ever uses). `GET /api/reports/weekly` now reports
+  contracts (Closed leads), total spend, cost per contract overall
+  and per source. With no spend recorded, cost per contract is
+  null, never invented.
+- **Live status.** `GET /api/live/status` reports every provider's
+  configured / test-mode state with setup steps, and never returns
+  a secret. Schema v9 migrates a v8 database in place (verified on
+  a simulated v8 database: rows preserved, new tables created).
+- Tests: 384 passed, 0 failed (was 330). New checks cover all of
+  the above with the test transports only; no real message, call,
+  event, or envelope was sent.
+
+Still NOT live (owner action needed, see the report): a live AI
+key, Twilio account + 10DLC, WhatsApp Business app + token,
+Google Cloud OAuth client + reconnect for the calendar scope, a
+property-data provider account, an e-sign provider account, and
+the Render deploy (blocked on Google sign-in verification).
+
+## What v2.4 added (2026-12-01, competitor research + UI redesign)
+
+Research in `COMPETITOR-RESEARCH-2026-12-01.md` (public web search and public YouTube videos only, signed out, no sign-in). Competitors compared: REsimpli, REI Reply, FreedomSoft, Apex Vivus, Follow Up Boss, Structurely / 21X, Hey Rafi, rkindl, AttendTo, AnroAgents, plus the wholesale guides from VeloTouch, Layer3Labs and Ascendix. Prices are as those pages reported them on 28-30 Nov 2026, and are labelled as such in the research file, not as live quotes.
+
+Implemented, all backend, all tested (290 passed, 0 failed):
+- Speed-to-lead: a Day 0 instant-response draft is created the moment a lead is added, due now, draft only, cycle 0 so it never blocks the Day 3/7/14 cycle.
+- 90-day nurture: opt-in Day 21/30/60/90 drafts, cycle 9, duplicate-proof, opt-out blocked.
+- Deal maths: MAO = ARV x 0.70 - repair estimate, offer range 95% of MAO to MAO, verdicts, estimate only, no comps invented. New lead fields: source, ARV, repair estimate (schema v7, migrated in place from v4).
+- Today dashboard: GET /api/dashboard/today, hot leads, overdue/due follow-ups, appointments in the next 24 hours with 24h/1h reminders, stale leads (9 days or more), next actions in priority order, sample leads counted separately, never in the call list.
+- Pre-call / handoff brief: GET /api/leads/{id}/brief, POST /api/leads/{id}/handoff (records the handoff in lead history, stage unchanged).
+- Chat: "What should I do today?" answers from the dashboard; "deal / MAO / offer" prices the hottest lead.
+- UI redesign (app/static/index.html): clean ChatGPT-like chat-first layout, dark purple brand, slim sidebar, Today first, a real Add a lead form with source / asking price / ARV / repairs, real Search chats (conversation list), Settings that shows the real account, plan and usage instead of demo values, no fake Attach / Voice buttons, no misleading Share button, SAMPLE badges on every sample lead. Fixed a JavaScript syntax error in the old Appointments view (a `${...}` interpolation inside a single-quoted string) that made the old page script fail to parse; the new file passes `node --check`.
+
+Not implemented, and why: real SMS / voice / missed-call text-back (needs Twilio / WhatsApp Business, live credentials, TCPA / 10DLC compliance, not safe to fake), live AI replies (needs a live provider key, owner approval), property data / comps / skip tracing (paid data providers, no account), e-signatures and contracts, cash-buyer marketplace, mobile app. See the research file for the full list.
+
 ## What v2.2 added (Phase 3: Gmail first, 2026-11-30)
 
 Gmail is the first real integration, end to end, for the designated
@@ -272,7 +355,7 @@ appointment double-booking/reschedule/cancel, the 24 integrations,
 free-plan limits (5/2/0), demo upgrade, Paystack subscription
 (initialize / callback / webhook signature / idempotency / cancel,
 test transport only), and persistence after a
-server restart. Last run: **241 passed, 0 failed** (2026-11-30, v2.3 Paystack phase).
+server restart. Last run: **290 passed, 0 failed** (2026-12-01, v2.4.0).
 A v1 database was also migrated by hand and verified: old leads,
 messages and usage counts survive under a non-login legacy user.
 

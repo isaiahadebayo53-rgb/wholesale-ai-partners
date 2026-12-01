@@ -79,7 +79,13 @@ def main():
     env = dict(os.environ, WAP_DB_PATH=DB, WAP_ALLOW_TEST_ACTIVATE="1", WAP_GMAIL_TEST_TRANSPORT="1",
              WAP_PAYSTACK_TEST_TRANSPORT="1", WAP_PAYSTACK_SECRET_KEY="test-secret-key",
              WAP_PAYSTACK_WEBHOOK_SECRET="test-webhook-secret", WAP_PAYSTACK_PLAN_CODE="PLN_test123",
-             WAP_PUBLIC_URL="http://127.0.0.1:8001")
+             WAP_PUBLIC_URL="http://127.0.0.1:8001",
+             WAP_TWILIO_TEST_TRANSPORT="1", WAP_WHATSAPP_TEST_TRANSPORT="1",
+             WAP_PROPERTY_TEST_TRANSPORT="1", WAP_ESIGN_TEST_TRANSPORT="1",
+             WAP_CALENDAR_TEST_TRANSPORT="1")
+    # NOTE: WAP_AI_TEST_TRANSPORT is deliberately NOT set for the server:
+    # it would route every existing chat test through the live test
+    # provider. Live AI is exercised by in-process unit checks below.
     py = os.path.join(ROOT, ".venv", "bin", "python")
     if not os.path.exists(py):
         py = sys.executable
@@ -99,7 +105,7 @@ def main():
             return 1
 
         code, health = req("GET", "/api/health", expect=200)
-        check("health version 2.3.1, schema 6", health.get("version") == "2.3.1" and health.get("schema_version") == 6, str(health))
+        check("health version 2.6.0, schema 9", health.get("version") == "2.6.0" and health.get("schema_version") == 9, str(health))
         # --- Gmail module unit checks (no network, no real Google call)
         sys.path.insert(0, ROOT)
         from app import gmail as gm
@@ -643,6 +649,297 @@ def main():
         code, plan_h = req("GET", "/api/plan", token=tok_h, expect=200)
         check("expired paid period no longer reports Pro",
               plan_h.get("plan") != "pro", str(plan_h))
+
+        # --- v2.4.0 competitor-research improvements (fresh user, trial)
+        code, reg_i = req("POST", "/api/auth/register", body={
+            "email": "i@test.example", "password": "password123", "name": "I Wholesaler"}, expect=200)
+        tok_i = reg_i["token"]
+        code, deal_lead = req("POST", "/api/leads", token=tok_i, body={
+            "name": "Deal Seller", "property": "12 Deal St", "city": "Houston",
+            "motivation": "Inherited house, wants to sell fast", "timeline": "This week",
+            "condition": "Needs repairs", "price": "Below market, flexible",
+            "asking_price": 120000, "estimated_value": 200000, "arv": 200000,
+            "repair_estimate": 20000, "source": "PPC",
+            "decision_maker": "Yes", "phone": "+1 713 555 0009", "channel": "WhatsApp"}, expect=200)
+        did = deal_lead["id"]
+        code, got_d = req("GET", f"/api/leads/{did}", token=tok_i, expect=200)
+        check("lead stores source, ARV and repair estimate",
+              got_d.get("source") == "PPC" and got_d.get("arv") == 200000 and got_d.get("repair_estimate") == 20000, str(got_d))
+        code, src_list = req("GET", "/api/leads?source=PPC", token=tok_i, expect=200)
+        check("leads filter by source", any(l["id"] == did for l in src_list), str(len(src_list)))
+        code, day0 = req("GET", "/api/followups", token=tok_i, expect=200)
+        check("Day 0 instant-response draft created on lead creation (cycle 0, draft, due now)",
+              any(f["lead_id"] == did and f["day"] == 0 and f.get("cycle") == 0 and f["status"] == "draft" for f in day0), str(day0))
+        code, deal = req("GET", f"/api/leads/{did}/deal", token=tok_i, expect=200)
+        check("deal maths: MAO = 200000 x 0.70 - 20000 = 120000, worth an offer",
+              deal.get("mao") == 120000 and deal.get("offer_low") == 114000 and deal.get("offer_high") == 120000
+              and deal.get("verdict") == "worth_an_offer", str(deal))
+        code, brief = req("GET", f"/api/leads/{did}/brief", token=tok_i, expect=200)
+        check("pre-call brief has BANT, deal, missing fields and a next step",
+              brief.get("deal", {}).get("mao") == 120000 and "next_step" in brief and "breakdown" in brief, str(brief))
+        code, hand = req("POST", f"/api/leads/{did}/handoff", token=tok_i,
+                         body={"to": "Acquisitions rep", "note": "Hot lead, call first"}, expect=200)
+        check("handoff records brief and returns it, stage unchanged",
+              hand.get("ok") is True and hand.get("brief", {}).get("lead", {}).get("id") == did, str(hand))
+        code, got_h = req("GET", f"/api/leads/{did}", token=tok_i, expect=200)
+        check("handoff recorded in lead history",
+              any(h["field"] == "handoff" for h in got_h.get("history", [])), str(got_h.get("history")))
+        code, deal_other = req("GET", f"/api/leads/{did}/deal", token=tok_a, expect=404)
+        check("another user cannot see this lead's deal (404)", code == 404, str(deal_other))
+        code, nur = req("POST", f"/api/followups/nurture/{did}", token=tok_i, expect=200)
+        check("90-day nurture drafts Day 21/30/60/90, cycle 9",
+              [f["day"] for f in nur] == [21, 30, 60, 90] and all(f.get("cycle") == 9 for f in nur), str(nur))
+        code, nur2 = req("POST", f"/api/followups/nurture/{did}", token=tok_i, expect=200)
+        check("duplicate nurture generate creates none", nur2 == [], str(nur2))
+        code, gen3 = req("POST", f"/api/followups/generate/{did}", token=tok_i, expect=200)
+        check("Day 3/7/14 cycle still generates 3 after Day 0 + nurture",
+              [f["day"] for f in gen3] == [3, 7, 14], str(gen3))
+        start_i = (datetime.now() + timedelta(hours=12)).replace(minute=0, second=0, microsecond=0)
+        code, appt_i = req("POST", "/api/appointments", token=tok_i, body={
+            "lead_id": did, "start": start_i.isoformat(), "mode": "Phone call"}, expect=200)
+        code, dash = req("GET", "/api/dashboard/today", token=tok_i, expect=200)
+        check("Today dashboard: counts, hot leads, next actions, appointment in 24h with reminders",
+              dash.get("counts", {}).get("appointments_next_24h") == 1
+              and len(dash.get("appointments_next_24h", [])) == 1
+              and dash["appointments_next_24h"][0].get("reminder_24h") is True
+              and len(dash.get("next_actions", [])) >= 1, str(dash.get("counts")))
+        check("Today dashboard reports sample leads separately, not as real leads",
+              dash.get("counts", {}).get("sample_leads") == 6
+              and dash.get("counts", {}).get("total_leads") == 1, str(dash.get("counts")))
+        code, chat_dash = req("POST", "/api/chat", token=tok_i,
+                              body={"text": "What should I do today?", "conversation": "main"}, expect=200)
+        check("chat 'what should I do today' answers from the dashboard",
+              "hot leads" in chat_dash.get("reply", "").lower(), str(chat_dash.get("reply")))
+
+        # --- v2.5.0 competitor-research round 2 (same fresh user I)
+        code, dash2 = req("GET", "/api/dashboard/today", token=tok_i, expect=200)
+        check("dashboard flags a real lead with no next action (sample leads never listed)",
+              dash2.get("counts", {}).get("no_next_action") == 1
+              and len(dash2.get("no_next_action_leads", [])) == 1
+              and dash2["no_next_action_leads"][0]["id"] == did, str(dash2.get("counts")))
+        check("dashboard measures average time to first reply (Day 0 draft counts)",
+              dash2.get("avg_first_reply_minutes") is not None
+              and dash2.get("avg_first_reply_minutes") >= 0, str(dash2.get("avg_first_reply_minutes")))
+        code, patched = req("PATCH", f"/api/leads/{did}", token=tok_i,
+                            body={"next_action": "Call them and book a time",
+                                  "next_action_due": "2026-12-02T10:00:00"}, expect=200)
+        code, got_n = req("GET", f"/api/leads/{did}", token=tok_i, expect=200)
+        check("next action saves on the lead with a due date",
+              got_n.get("next_action") == "Call them and book a time"
+              and got_n.get("next_action_due") == "2026-12-02T10:00:00", str(got_n.get("next_action")))
+        code, dash3 = req("GET", "/api/dashboard/today", token=tok_i, expect=200)
+        check("dashboard no longer flags the lead once a next action is set",
+              dash3.get("counts", {}).get("no_next_action") == 0, str(dash3.get("counts")))
+        code, cl = req("GET", f"/api/leads/{did}/checklist", token=tok_i, expect=200)
+        check("deal checklist has 7 steps, none done at first",
+              cl.get("total") == 7 and cl.get("done_count") == 0
+              and cl["steps"][0] == "Contact the seller", str(cl))
+        code, cl2 = req("POST", f"/api/leads/{did}/checklist", token=tok_i,
+                        body={"step": 0, "done": True}, expect=200)
+        check("checklist step can be marked done", cl2.get("done_count") == 1 and 0 in cl2.get("done", []), str(cl2))
+        code, cl_bad = req("POST", f"/api/leads/{did}/checklist", token=tok_i,
+                           body={"step": 9, "done": True}, expect=400)
+        check("checklist rejects a step outside 0-6", code == 400, str(cl_bad))
+        code, note = req("POST", f"/api/leads/{did}/notes", token=tok_i,
+                         body={"text": "Seller prefers calls after 6pm."}, expect=200)
+        check("lead note saves", note.get("ok") is True, str(note))
+        code, notes = req("GET", f"/api/leads/{did}/notes", token=tok_i, expect=200)
+        check("lead notes list the note",
+              len(notes) == 1 and notes[0]["text"] == "Seller prefers calls after 6pm.", str(notes))
+        code, note_bad = req("POST", f"/api/leads/{did}/notes", token=tok_i,
+                             body={"text": "   "}, expect=400)
+        check("empty note is rejected", code == 400, str(note_bad))
+        code, notes_other = req("GET", f"/api/leads/{did}/notes", token=tok_a, expect=404)
+        check("another user cannot read this lead's notes (404)", code == 404, str(notes_other))
+        code, buyer = req("POST", "/api/buyers", token=tok_i, body={
+            "name": "H-Town Homes LLC", "city": "Houston", "max_price": 150000,
+            "phone": "+1 713 555 0100"}, expect=200)
+        bid = buyer["id"]
+        code, buyer2 = req("POST", "/api/buyers", token=tok_i, body={
+            "name": "Dallas Cash Co", "city": "Dallas", "max_price": 50000}, expect=200)
+        code, match = req("GET", f"/api/leads/{did}/buyers", token=tok_i, expect=200)
+        check("buyer match: Houston buyer at $150k matches the $120k MAO deal, Dallas buyer does not",
+              any(b["id"] == bid for b in match.get("matched", []))
+              and any(b["name"] == "Dallas Cash Co" for b in match.get("other_buyers", [])), str(match))
+        code, chat_buy = req("POST", "/api/chat", token=tok_i,
+                             body={"text": "Show my cash buyers", "conversation": "main"}, expect=200)
+        check("chat 'show my cash buyers' lists the saved buyers",
+              "H-Town Homes LLC" in chat_buy.get("reply", ""), str(chat_buy.get("reply")))
+        code, rep = req("GET", "/api/reports/weekly", token=tok_i, expect=200)
+        check("weekly report counts only real leads, sample leads excluded",
+              rep.get("leads_added_7d") == 1 and rep.get("total_real_leads") == 1
+              and rep.get("appointments_booked_7d") == 1
+              and rep.get("by_source", {}).get("PPC") == 1, str(rep))
+        code, chat_rep = req("POST", "/api/chat", token=tok_i,
+                             body={"text": "How did I do this week?", "conversation": "main"}, expect=200)
+        check("chat weekly report answers with last-7-days numbers",
+              "last 7 days" in chat_rep.get("reply", "").lower(), str(chat_rep.get("reply")))
+        code, ob = req("GET", "/api/onboarding", token=tok_i, expect=200)
+        check("onboarding checklist is computed from real data: lead, priced deal and appointment done, Gmail not",
+              ob.get("done") == 3 and ob.get("total") == 4
+              and [s["id"] for s in ob["steps"] if s["done"]] == ["add_lead", "price_deal", "book_appointment"], str(ob))
+        code, tmpl = req("GET", "/api/followups/templates", token=tok_i, expect=200)
+        check("missed-call text-back templates: 3, first asks for the address, never the price",
+              len(tmpl.get("templates", [])) == 3
+              and "address" in tmpl["templates"][0]["text"].lower(), str(tmpl))
+        # CSV is text, not JSON: fetch it raw with the auth header.
+        exp_req = urllib.request.Request(BASE + "/api/leads/export", method="GET")
+        exp_req.add_header("Authorization", "Bearer " + tok_i)
+        with urllib.request.urlopen(exp_req, timeout=10) as exp_resp:
+            exp = exp_resp.read().decode()
+            exp_code = exp_resp.status
+            exp_type = exp_resp.headers.get("Content-Type", "")
+        check("CSV export lists the real lead and flags the sample column",
+              exp_code == 200 and "text/csv" in exp_type
+              and "Deal Seller" in exp and "name,phone,property,city,source" in exp, exp[:200])
+        code, del_b = req("DELETE", f"/api/buyers/{bid}", token=tok_i, expect=200)
+        code, buyers = req("GET", "/api/buyers", token=tok_i, expect=200)
+        check("buyer delete removes only that buyer",
+              all(b["id"] != bid for b in buyers) and len(buyers) == 1, str(buyers))
+
+
+        # --- v2.6.0 live providers in code (test transports only, no real sends)
+        code, live = req("GET", "/api/live/status", token=tok_i, expect=200)
+        check("live status: Twilio + WhatsApp configured in test mode, no secrets exposed",
+              live.get("twilio", {}).get("configured") is True
+              and live.get("whatsapp", {}).get("configured") is True
+              and live.get("twilio", {}).get("test_mode") is True
+              and "TWILIO_TOKEN" not in json.dumps(live)
+              and "WHATSAPP_TOKEN" not in json.dumps(live), str(live))
+        check("live status: property + esign in test mode, calendar scopes include calendar.events",
+              live.get("property", {}).get("test_mode") is True
+              and live.get("esign", {}).get("test_mode") is True
+              and "https://www.googleapis.com/auth/calendar.events" in live.get("calendar", {}).get("scopes", []),
+              str(live))
+        # AI provider unit checks (in-process, no network, no real key)
+        from app import ai as ai_mod
+        from app import live as live_mod
+        os.environ["WAP_AI_PROVIDER"] = "openai"
+        os.environ["WAP_AI_API_KEY"] = "test-key-not-real"
+        st = ai_mod.ai_status()
+        check("AI status with provider + key set reports live_ai, never returns the key",
+              st.get("live_ai") is True and st.get("provider") == "openai"
+              and "test-key-not-real" not in json.dumps(st), str(st))
+        os.environ["WAP_AI_TEST_TRANSPORT"] = "1"
+        lp = ai_mod.LiveProvider()
+        lr = lp.generate(user_text="Hello", context={})
+        check("live AI test transport returns a labelled test reply, no network call",
+              "Test AI reply" in lr.get("reply", "") and lr.get("test_mode") is True, str(lr))
+        del os.environ["WAP_AI_TEST_TRANSPORT"]
+        os.environ["WAP_AI_PROVIDER"] = "bogus-provider"
+        st2 = ai_mod.ai_status()
+        check("unsupported AI provider reports live_ai=false, builtin still answers",
+              st2.get("live_ai") is False, str(st2))
+        del os.environ["WAP_AI_PROVIDER"]; del os.environ["WAP_AI_API_KEY"]
+        check("property estimate without a provider invents no comps",
+              live_mod.property_estimate("1 Test St", "Houston", arv=200000)["comps"] == []
+              and live_mod.property_estimate("1 Test St", "Houston", arv=200000)["arv"] == 200000,
+              str(live_mod.property_estimate("1 Test St", "Houston", arv=200000)))
+        # SMS: draft-first, opt-out, delivery recorded
+        code, sms_no = req("POST", "/api/messaging/sms", token=tok_i,
+                           body={"lead_id": did, "body": "Hi, checking in.", "approve": False}, expect=200)
+        check("SMS without approve is not sent", sms_no.get("ok") is False, str(sms_no))
+        code, sms = req("POST", "/api/messaging/sms", token=tok_i,
+                        body={"lead_id": did, "body": "Hi, checking in about your house.", "approve": True}, expect=200)
+        check("SMS with approve returns test delivery id",
+              sms.get("delivery", "").startswith("test_sms_sent:SMtest") and sms.get("test_mode") is True, str(sms))
+        code, out = req("GET", "/api/outbound", token=tok_i, expect=200)
+        check("outbound log records the SMS with provider id and lead",
+              any(o.get("channel") == "sms" and o.get("lead_id") == did and "SMtest" in (o.get("provider_message_id") or "")
+                  for o in out), str(out))
+        code, out_a = req("GET", "/api/outbound", token=tok_a, expect=200)
+        check("outbound log is per-user (user A sees none of user I's SMS)", out_a == [], str(out_a))
+        req("PATCH", f"/api/leads/{did}", token=tok_i, body={"opt_out": True})
+        code, sms_opt = req("POST", "/api/messaging/sms", token=tok_i,
+                            body={"lead_id": did, "body": "Hi again.", "approve": True}, expect=409)
+        check("opted-out lead blocks SMS (409)", code == 409, str(sms_opt))
+        req("PATCH", f"/api/leads/{did}", token=tok_i, body={"opt_out": False})
+        # WhatsApp + missed-call text-back
+        code, wa = req("POST", "/api/messaging/whatsapp", token=tok_i,
+                       body={"lead_id": did, "body": "Hi, checking in on WhatsApp.", "approve": True}, expect=200)
+        check("WhatsApp with approve returns test delivery id",
+              wa.get("delivery", "").startswith("test_whatsapp_sent:wamid.test"), str(wa))
+        code, mc_no = req("POST", "/api/messaging/missed-call", token=tok_i,
+                          body={"lead_id": did, "template_id": "standard", "approve": False}, expect=200)
+        check("missed-call text-back without approve is not sent", mc_no.get("ok") is False, str(mc_no))
+        code, mc_bad = req("POST", "/api/messaging/missed-call", token=tok_i,
+                           body={"lead_id": did, "template_id": "nope", "approve": True}, expect=400)
+        check("missed-call with unknown template rejected (400)", code == 400, str(mc_bad))
+        code, mc = req("POST", "/api/messaging/missed-call", token=tok_i,
+                       body={"lead_id": did, "template_id": "qualification", "approve": True}, expect=200)
+        check("missed-call text-back sends the qualification template by SMS",
+              mc.get("template_id") == "qualification"
+              and mc.get("delivery", "").startswith("test_sms_sent:SMtest"), str(mc))
+        # Follow-up send via the SMS channel
+        code, sms_lead = req("POST", "/api/leads", token=tok_i, body={
+            "name": "SMS Seller", "property": "9 SMS St", "city": "Houston",
+            "motivation": "Inherited house, wants to sell fast", "timeline": "This week",
+            "condition": "Needs repairs", "price": "Below market, flexible",
+            "asking_price": 110000, "estimated_value": 180000,
+            "decision_maker": "Yes", "phone": "+1 713 555 0011", "channel": "SMS"}, expect=200)
+        sid = sms_lead["id"]
+        code, sfus = req("POST", f"/api/followups/generate/{sid}", token=tok_i, expect=200)
+        sfid = sfus[0]["id"]
+        req("POST", f"/api/followups/{sfid}/approve", token=tok_i)
+        code, ssent = req("POST", "/api/followups/send", token=tok_i,
+                          body={"followup_id": sfid, "approve": True, "channel": "sms"}, expect=200)
+        check("approved follow-up sends via SMS channel, delivery test_sms_sent",
+              ssent.get("channel") == "sms" and ssent.get("delivery", "").startswith("test_sms_sent:"), str(ssent))
+        # Google Calendar: status, then sync on a new booking (test transport)
+        code, cal = req("GET", "/api/integrations/calendar/status", token=tok_i, expect=200)
+        check("calendar status names the calendar.events scope, not configured without a Google client",
+              "https://www.googleapis.com/auth/calendar.events" in cal.get("scopes", [])
+              and cal.get("configured") is False, str(cal))
+        code, gtest_i = req("POST", "/api/integrations/gmail/test-connect", token=tok_i, expect=200)
+        start_cal = (datetime.now() + timedelta(days=3)).replace(minute=0, second=0, microsecond=0)
+        code, appt_cal = req("POST", "/api/appointments", token=tok_i, body={
+            "lead_id": did, "start": start_cal.isoformat(), "mode": "Phone call"}, expect=200)
+        check("appointment booking syncs to Calendar in test mode, event id recorded",
+              appt_cal.get("sync") == "test_synced"
+              and appt_cal.get("calendar_event_id", "").startswith("test-event-"), str(appt_cal))
+        code, sync_again = req("POST", f"/api/appointments/{appt_cal['id']}/sync-calendar", token=tok_i, expect=200)
+        check("re-syncing an already synced appointment returns the same event id",
+              sync_again.get("calendar_event_id") == appt_cal.get("calendar_event_id"), str(sync_again))
+        # Property estimate (test provider) + e-sign
+        code, pest = req("GET", f"/api/leads/{did}/property-estimate", token=tok_i, expect=200)
+        check("property estimate in test mode returns 2 comps, ARV 200000, deal MAO 120000",
+              len(pest.get("estimate", {}).get("comps", [])) == 2
+              and pest["estimate"].get("arv") == 200000
+              and pest.get("deal", {}).get("mao") == 120000, str(pest))
+        code, es_no = req("POST", f"/api/leads/{did}/esign", token=tok_i,
+                          body={"document_name": "Purchase agreement", "signer_email": "seller@example.com",
+                                "approve": False}, expect=200)
+        check("e-sign without approve is not sent", es_no.get("ok") is False, str(es_no))
+        code, es = req("POST", f"/api/leads/{did}/esign", token=tok_i,
+                       body={"document_name": "Purchase agreement", "signer_email": "seller@example.com",
+                             "approve": True}, expect=200)
+        check("e-sign with approve returns a test envelope id",
+              es.get("envelope_id", "").startswith("env_test") and es.get("test_mode") is True, str(es))
+        code, es_list = req("GET", f"/api/leads/{did}/esign", token=tok_i, expect=200)
+        check("e-sign envelopes list the created envelope",
+              len(es_list) == 1 and es_list[0].get("envelope_id") == es.get("envelope_id"), str(es_list))
+        code, es_other = req("GET", f"/api/leads/{did}/esign", token=tok_a, expect=404)
+        check("another user cannot see this lead's e-sign envelopes (404)", code == 404, str(es_other))
+        # Cost per contract: spend recorded, then a Closed lead
+        code, rep0 = req("GET", "/api/reports/weekly", token=tok_i, expect=200)
+        check("weekly report with no spend recorded reports cost per contract as null, never invented",
+              rep0.get("cost_per_contract_minor") is None
+              and rep0.get("cost_per_contract_by_source", {}).get("PPC", {}).get("cost_per_contract_minor") is None,
+              str(rep0.get("cost_per_contract_by_source")))
+        code, spend = req("POST", "/api/reports/spend", token=tok_i,
+                          body={"source": "PPC", "amount_minor": 50000, "note": "PPC ads, week of Dec 1"}, expect=200)
+        check("marketing spend records $500 for PPC", spend.get("amount_usd") == 500.0, str(spend))
+        code, spend_bad = req("POST", "/api/reports/spend", token=tok_i,
+                              body={"source": "PPC", "amount_minor": -100}, expect=400)
+        check("negative marketing spend rejected (400)", code == 400, str(spend_bad))
+        req("PATCH", f"/api/leads/{did}", token=tok_i, body={"stage": "Closed"})
+        code, rep1 = req("GET", "/api/reports/weekly", token=tok_i, expect=200)
+        check("cost per contract: $500 spend / 1 Closed PPC lead = $500",
+              rep1.get("contracts_total") == 1
+              and rep1.get("cost_per_contract_minor") == 50000
+              and rep1.get("cost_per_contract_usd") == 500.0
+              and rep1.get("cost_per_contract_by_source", {}).get("PPC", {}).get("cost_per_contract_minor") == 50000,
+              str(rep1.get("cost_per_contract_by_source")))
 
         # --- free-plan limits: expire user A's trial in the DB, then count
         conn = sqlite3.connect(DB)

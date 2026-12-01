@@ -61,6 +61,30 @@ services:
         sync: false
       - key: WAP_AI_API_KEY
         sync: false
+      - key: WAP_AI_MODEL
+        sync: false
+      - key: TWILIO_SID
+        sync: false
+      - key: TWILIO_TOKEN
+        sync: false
+      - key: TWILIO_NUMBER
+        sync: false
+      - key: WHATSAPP_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WAP_PROPERTY_PROVIDER
+        sync: false
+      - key: WAP_PROPERTY_API_KEY
+        sync: false
+      - key: WAP_PROPERTY_BASE_URL
+        sync: false
+      - key: WAP_ESIGN_PROVIDER
+        sync: false
+      - key: WAP_ESIGN_API_KEY
+        sync: false
+      - key: WAP_ESIGN_BASE_URL
+        sync: false
       - key: WAP_PAYSTACK_SECRET_KEY
         sync: false
       - key: WAP_PAYSTACK_PLAN_CODE
