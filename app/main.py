@@ -1,5 +1,5 @@
 """
-Wholesale AI Partners - Python + FastAPI version 2.6.0 (live providers in code, 2026-12-01).
+Wholesale AI Partners - Python + FastAPI version 2.7.0 (audit repair, 2026-12-01).
 
 ChatGPT-like interface, chat first. Persistent SQLite storage with
 migrations, real user authentication and account isolation, server-enforced
@@ -10,6 +10,16 @@ until genuinely implemented), Paystack subscription: USD $27/month = 2700 cents,
 transactions + signed webhooks only; no frontend success message
 grants Pro (see app/paystack.py).
 
+v2.7.0 (2026-12-01, audit repair, no live services added):
+  user isolation enforced on every query (no sample or other-user data
+  as fallback), sample leads are opt-in only and never counted as real,
+  chat request-id idempotency (no duplicate processing, no stale reply
+  overwriting a newer one), data questions answered by the rule engine
+  from the user's real records, live AI only for open questions and
+  only with the user's real data in context, genuine 3-day trial dates
+  that never restart and never resurrect a cancelled plan, Paystack
+  webhook customer-email verification, and a full audit test suite.
+  Price unchanged: $27/month.
 v2.6.0 (2026-12-01, live providers implemented in code, no live keys set):
   provider-agnostic live AI (OpenAI / Anthropic / Gemini / OpenAI-compatible,
   env only, rule-based fallback), Twilio SMS and missed-call text-back,
@@ -95,7 +105,7 @@ STATIC_DIR = BASE / "static"
 TRIAL_DAYS = 3
 FREE_LIMITS = {"replies": 5, "outreach": 2, "appointments": 0}
 PRO_PRICE = 27
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 SESSION_DAYS = 30
 APPOINTMENT_MINUTES = 30
 # The 11 pipeline stages, preserved exactly. Stage changes are validated
@@ -108,7 +118,7 @@ PIPELINE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
 BOOKABLE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
                    "Follow-up required", "Appointment scheduled"]
 
-app = FastAPI(title="Wholesale AI Partners", version="2.6.0")
+app = FastAPI(title="Wholesale AI Partners", version="2.7.0")
 security = HTTPBearer(auto_error=False)
 
 # ---------------------------------------------------------------- database
@@ -358,6 +368,25 @@ def init_db():
         _add_column(conn, "appointments", "calendar_sync TEXT")
         c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         conn.commit()
+    if version < 10:
+        # v10 (2026-12-01, audit repair v2.7.0): user isolation + trial
+        # correctness + chat idempotency.
+        # - users.sample_data_enabled: sample leads are NEVER seeded
+        #   automatically any more. A user only gets the six SAMPLE leads
+        #   when they explicitly enable sample data in Settings; disabling
+        #   it deletes them. Old accounts that already have samples keep
+        #   them, flagged sample=1, until the user turns samples off.
+        # - chat_requests: one row per client request_id. A retried or
+        #   double-clicked chat message is answered from the stored reply
+        #   instead of being processed twice (no duplicate user message,
+        #   no double usage bump, no stale reply overwriting a newer one).
+        _add_column(conn, "users", "sample_data_enabled INTEGER DEFAULT 0")
+        conn.execute("""CREATE TABLE IF NOT EXISTS chat_requests (
+            request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+            conversation_id INTEGER REFERENCES conversations(id), conversation TEXT,
+            reply TEXT, created TEXT)""")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
     conn.close()
 
 
@@ -411,7 +440,8 @@ def user_dict(u):
     return {"id": u["id"], "email": u["email"], "name": u.get("name"),
             "plan": u.get("plan"), "timezone": u.get("timezone"),
             "business_name": u.get("business_name"), "market": u.get("market"),
-            "trial_started": u.get("trial_started")}
+            "trial_started": u.get("trial_started"),
+            "sample_data_enabled": bool(u.get("sample_data_enabled"))}
 
 
 # ---------------------------------------------------------------- sample leads
@@ -637,15 +667,44 @@ def _check_not_past(start, user):
             "Pick a future time.")
 
 # ---------------------------------------------------------------- plan / limits
+def _trial_info(user):
+    """Genuine trial dates for one user. The trial starts once, on
+    registration (trial_started), lasts exactly TRIAL_DAYS, and never
+    restarts: signing in again does not move trial_started, and a user
+    whose plan is 'free' (cancelled or expired Pro) is never shown as
+    trial again, even inside the original 3-day window."""
+    try:
+        started = date.fromisoformat(user.get("trial_started") or date.today().isoformat())
+    except ValueError:
+        started = date.today()
+    expires = started + timedelta(days=TRIAL_DAYS)
+    expires_dt = datetime.combine(expires, datetime.min.time())
+    seconds_left = max(0, int((expires_dt - datetime.now()).total_seconds()))
+    days_left = TRIAL_DAYS - (date.today() - started).days
+    return {"trial_started": started.isoformat(), "trial_expires": expires.isoformat(),
+            "trial_days_left": max(0, days_left),
+            "trial_hours_left": round(seconds_left / 3600, 1),
+            "trial_expired": days_left <= 0}
+
+
 def plan_state(user):
-    created = date.fromisoformat((user.get("trial_started") or date.today().isoformat()))
-    days_left = TRIAL_DAYS - (date.today() - created).days
+    """Server-side plan truth. The stored plan decides, the trial window
+    only refines it:
+    - 'pro' stays Pro (expiry is enforced separately: get_current_user
+      downgrades a Pro whose paid period has ended, and the Paystack
+      subscription.disable webhook does the same).
+    - 'trial' is a trial ONLY while the 3-day window is still open.
+      After the window it is 'free', with the free limits.
+    - 'free' is always free, even inside the original trial window:
+      a cancelled or expired Pro never resurrects into a trial.
+    The frontend never decides the plan; it only displays this."""
+    info = _trial_info(user)
     plan = user.get("plan", "trial")
     if plan == "pro":
-        return {"plan": "pro", "days_left": None, "limits": None}
-    if days_left > 0:
-        return {"plan": "trial", "days_left": days_left, "limits": None}
-    return {"plan": "free", "days_left": 0, "limits": FREE_LIMITS}
+        return {"plan": "pro", "days_left": None, "limits": None, **info}
+    if plan == "trial" and not info["trial_expired"]:
+        return {"plan": "trial", "days_left": info["trial_days_left"], "limits": None, **info}
+    return {"plan": "free", "days_left": 0, "limits": FREE_LIMITS, **info}
 
 
 def today_usage(user_id):
@@ -685,9 +744,32 @@ def paywall_message(user, kind):
 
 
 def usage_response(user):
+    """Everything the frontend shows about plan and usage, computed on
+    the server. Includes the genuine trial dates, the billing period,
+    and how much of today's free allowance is left, so the UI never
+    has to guess or compute a plan from a frontend value."""
     st = plan_state(user)
-    return {**st, "usage": today_usage(user["id"]), "price": PRO_PRICE,
-            "reset_at": (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")}
+    used = today_usage(user["id"])
+    if st["plan"] == "free":
+        remaining = {k: max(0, FREE_LIMITS[k] - used.get(k, 0)) for k in FREE_LIMITS}
+        billing_period = None
+    elif st["plan"] == "trial":
+        remaining = None  # unlimited during the trial
+        billing_period = {"start": st["trial_started"], "end": st["trial_expires"],
+                          "kind": "trial"}
+    else:
+        remaining = None  # unlimited on Pro
+        billing_period = None
+        conn = db()
+        sub = _active_subscription(conn, user["id"])
+        conn.close()
+        if sub:
+            billing_period = {"start": sub.get("current_period_start"),
+                              "end": sub.get("current_period_end"), "kind": "pro"}
+    out = {**st, "usage": used, "usage_remaining": remaining,
+           "billing_period": billing_period, "price": PRO_PRICE,
+           "reset_at": (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")}
+    return out
 
 
 # ---------------------------------------------------------------- knowledge base
@@ -732,6 +814,10 @@ class ChatIn(BaseModel):
     text: str
     conversation_id: int | None = None
     conversation: str = "main"
+    # Client-generated idempotency key (uuid). The same request_id is
+    # never processed twice: a retry or double-click returns the stored
+    # reply instead of inserting a second message or consuming usage.
+    request_id: str | None = None
 
 
 class LeadIn(BaseModel):
@@ -858,7 +944,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": "2.6.0", "schema_version": SCHEMA_VERSION,
+    return {"ok": True, "version": "2.7.0", "schema_version": SCHEMA_VERSION,
             "ai": ai_status()}
 
 
@@ -884,13 +970,14 @@ def api_register(body: RegisterIn):
         " VALUES (?,?,?,?, 'trial', 'America/New_York', ?, ?)",
         (email, body.name, _hash_password(body.password, salt), salt, now, date.today().isoformat()))
     user_id = cur.lastrowid
-    seed_sample_leads(conn, user_id)
     conn.commit()
     token = _new_user_token(conn, user_id)
     conn.close()
     return {"ok": True, "token": token,
             "user": {"id": user_id, "email": email, "name": body.name, "plan": "trial"},
-            "note": "3-day free trial started, no card. The six SAMPLE leads were added to your account, marked SAMPLE."}
+            "note": "3-day free trial started, no card. Your account starts empty: "
+                    "no sample leads are added. Turn sample data on in Settings if "
+                    "you want the six labelled SAMPLE leads for a tour."}
 
 
 @app.post("/api/auth/login")
@@ -919,6 +1006,45 @@ def api_logout(user=Depends(get_current_user), creds: HTTPAuthorizationCredentia
 @app.get("/api/auth/me")
 def api_me(user=Depends(get_current_user)):
     return {"user": user_dict(user), **usage_response(user)}
+
+
+class SampleDataIn(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/settings/sample-data")
+def api_sample_data(body: SampleDataIn, user=Depends(get_current_user)):
+    """Explicit sample-data opt-in, the only way sample leads enter an
+    account. Registration never seeds them. Enabling copies the six
+    SAMPLE leads (idempotent); disabling deletes the user's sample
+    leads and everything attached to them (follow-ups, appointments,
+    notes, history, outbound log, e-sign envelopes). Real leads are
+    never touched either way."""
+    conn = db()
+    if body.enabled:
+        conn.execute("UPDATE users SET sample_data_enabled=1 WHERE id=?", (user["id"],))
+        seed_sample_leads(conn, user["id"])
+        conn.commit()
+        n = conn.execute("SELECT COUNT(*) n FROM leads WHERE user_id=? AND sample=1",
+                         (user["id"],)).fetchone()["n"]
+        conn.close()
+        return {"ok": True, "sample_data_enabled": True, "sample_leads": n,
+                "note": "Sample data on. The six SAMPLE leads are examples only, "
+                        "marked SAMPLE, and never counted as real leads, reports, "
+                        "outreach, or appointments."}
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM leads WHERE user_id=? AND sample=1", (user["id"],))]
+    for lid in ids:
+        for table in ("followups", "appointments", "lead_notes", "lead_history",
+                      "outbound_messages", "esign_envelopes"):
+            conn.execute(f"DELETE FROM {table} WHERE lead_id=?", (lid,))
+    conn.execute("DELETE FROM leads WHERE user_id=? AND sample=1", (user["id"],))
+    conn.execute("UPDATE users SET sample_data_enabled=0 WHERE id=?", (user["id"],))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "sample_data_enabled": False, "sample_leads": 0,
+            "note": f"Sample data off. {len(ids)} sample lead(s) removed. "
+                    "Your real leads were not touched."}
 
 
 # ---------------------------------------------------------------- plan / upgrade
@@ -984,14 +1110,24 @@ def _record_payment(conn, user_id, reference, amount_minor, currency, status,
 def _activate_pro(conn, user_id, subscription_code=None, period_end=None, plan_code=None,
                   email_token=None):
     now = datetime.now().isoformat()
+    if subscription_code:
+        # A subscription code belongs to exactly one user. If the code
+        # already lives on another user's row, never move it onto this
+        # account and never grant Pro on it.
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE paystack_subscription_code=?", (subscription_code,)).fetchone()
+        if row and row["user_id"] != user_id:
+            conn.commit()
+            return
     conn.execute("UPDATE users SET plan='pro' WHERE id=?", (user_id,))
     if subscription_code:
         row = conn.execute(
-            "SELECT * FROM subscriptions WHERE paystack_subscription_code=?", (subscription_code,)).fetchone()
+            "SELECT * FROM subscriptions WHERE paystack_subscription_code=? AND user_id=?",
+            (subscription_code, user_id)).fetchone()
         if row:
             conn.execute("UPDATE subscriptions SET status='active', current_period_end=?,"
-                         " email_token=COALESCE(?, email_token), updated=? WHERE id=?",
-                         (period_end, email_token, now, row["id"]))
+                         " email_token=COALESCE(?, email_token), updated=? WHERE id=? AND user_id=?",
+                         (period_end, email_token, now, row["id"], user_id))
         else:
             conn.execute(
                 "INSERT INTO subscriptions (user_id, paystack_subscription_code, plan_code, status,"
@@ -1188,6 +1324,12 @@ async def api_paystack_webhook(request: Request):
                 return JSONResponse({"ok": False, "error": f"Subscription fetch failed: {e}"}, status_code=502)
             fdata = fetched.get("data") or {}
             fplan = fdata.get("plan") or {}
+            # The fetched subscription must belong to this customer.
+            # A subscription.create for another customer's code must
+            # never grant this user Pro, even if the plan itself is right.
+            f_customer_email = ((fdata.get("customer") or {}).get("email") or "").lower()
+            if f_customer_email and f_customer_email != user_row["email"].lower():
+                return JSONResponse({"ok": True, "note": "Fetched subscription belongs to a different customer; no plan change."})
             f_ok = (fetched.get("status") is True and fdata.get("status") == "active"
                     and fdata.get("amount") == paystack_mod.AMOUNT_MINOR
                     and fdata.get("currency") == paystack_mod.CURRENCY)
@@ -1367,15 +1509,23 @@ def _is_attention(lead):
 def api_add_lead(body: LeadIn, user=Depends(get_current_user)):
     conn = db()
     now = datetime.now().isoformat()
+    # Score at creation, with the same deterministic BANT scorer the
+    # sample seeds and /qualify use. A lead added with strong motivation,
+    # timeline and decision maker is Hot from the moment it arrives, so
+    # "Show my hot leads", Today and the pipeline see it at once instead
+    # of waiting for someone to press Qualify. A manual override, when
+    # set later, still wins (see score_lead).
+    score, tier, breakdown = score_lead(body.model_dump())
     cur = conn.execute(
         "INSERT INTO leads (user_id, name, property, city, motivation, timeline, condition, price,"
         " asking_price, estimated_value, arv, repair_estimate, source, decision_maker, phone, email, channel, stage,"
-        " score, tier, sample, last_contact_at, created, updated)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New',NULL,NULL,0,?,?,?)",
+        " score, tier, score_breakdown, sample, last_contact_at, created, updated)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'New',?,?,?,0,?,?,?)",
         (user["id"], body.name, body.property, body.city, body.motivation, body.timeline,
          body.condition, body.price, body.asking_price, body.estimated_value,
          body.arv, body.repair_estimate, body.source,
-         body.decision_maker, body.phone, body.email, body.channel, now, now, now))
+         body.decision_maker, body.phone, body.email, body.channel,
+         score, tier, json.dumps(breakdown), now, now, now))
     lid = cur.lastrowid
     # Speed-to-lead, Day 0: competitors answer in under 60 seconds; WAP
     # cannot send a real SMS without a connected channel, so it creates
@@ -1391,8 +1541,9 @@ def api_add_lead(body: LeadIn, user=Depends(get_current_user)):
         (lid, user["id"], 0, 0, day0_text, now, now, f"{lid}:0:0", now))
     conn.commit()
     conn.close()
-    return {"ok": True, "id": lid, "sample": False,
+    return {"ok": True, "id": lid, "sample": False, "score": score, "tier": tier,
             "note": "Real lead created. It is not marked SAMPLE and is separate from demo data. "
+                    f"Automatic BANT score {score}/100, {tier}. "
                     "A Day 0 instant-response draft was created, due now, for your approval."}
 
 
@@ -1429,7 +1580,8 @@ def api_get_lead(lead_id: int, user=Depends(get_current_user)):
         raise HTTPException(404, "Lead not found")
     lead = lead_dict(row)
     history = [dict(r) for r in conn.execute(
-        "SELECT * FROM lead_history WHERE lead_id=? ORDER BY id DESC LIMIT 20", (lead_id,))]
+        "SELECT * FROM lead_history WHERE lead_id=? AND user_id=? ORDER BY id DESC LIMIT 20",
+        (lead_id, user["id"]))]
     conn.close()
     return {**lead, "history": history}
 
@@ -1583,11 +1735,18 @@ def api_clear_score(lead_id: int, user=Depends(get_current_user)):
 
 @app.post("/api/leads/seed-samples")
 def api_seed_samples(user=Depends(get_current_user)):
+    """Explicit opt-in only: adds the six SAMPLE leads to the caller's
+    own account and records sample_data_enabled, exactly like enabling
+    sample data in Settings. Registration never calls this."""
     conn = db()
+    conn.execute("UPDATE users SET sample_data_enabled=1 WHERE id=?", (user["id"],))
     seed_sample_leads(conn, user["id"])
     conn.commit()
     conn.close()
-    return {"ok": True, "note": "Six SAMPLE leads ensured in your account."}
+    return {"ok": True, "sample_data_enabled": True,
+            "note": "Six SAMPLE leads ensured in your account. They are examples only, "
+                    "marked SAMPLE, and never counted as real leads. Turn sample data "
+                    "off in Settings to remove them."}
 
 
 @app.get("/api/pipeline")
@@ -1618,12 +1777,12 @@ def _dashboard_data(conn, user):
     real = [l for l in leads if not l.get("sample")]
     followups = [dict(r) for r in conn.execute(
         "SELECT f.*, l.name AS lead_name FROM followups f JOIN leads l ON l.id=f.lead_id "
-        "WHERE f.user_id=? ORDER BY f.due_at", (user["id"],))]
+        "WHERE f.user_id=? AND l.sample=0 ORDER BY f.due_at", (user["id"],))]
     overdue = [f for f in followups if f["status"] == "overdue"]
     due = [f for f in followups if f["status"] == "due"]
     appts = [dict(r) for r in conn.execute(
         "SELECT a.*, l.name AS lead_name FROM appointments a JOIN leads l ON l.id=a.lead_id "
-        "WHERE a.user_id=? AND a.status='booked' ORDER BY a.start", (user["id"],))]
+        "WHERE a.user_id=? AND a.status='booked' AND l.sample=0 ORDER BY a.start", (user["id"],))]
     upcoming = []
     for a in appts:
         try:
@@ -1726,7 +1885,8 @@ def _lead_brief(conn, user, lead):
         "SELECT * FROM appointments WHERE lead_id=? AND user_id=? AND status='booked' ORDER BY start LIMIT 1",
         (lead["id"], user["id"]))]
     history = [dict(r) for r in conn.execute(
-        "SELECT * FROM lead_history WHERE lead_id=? ORDER BY id DESC LIMIT 5", (lead["id"],))]
+        "SELECT * FROM lead_history WHERE lead_id=? AND user_id=? ORDER BY id DESC LIMIT 5",
+        (lead["id"], user["id"]))]
     deal = deal_math(lead)
     if tier == "Hot":
         next_step = "Call them now and book a time. Do not wait for a follow-up cycle."
@@ -2134,7 +2294,8 @@ def api_gen_followups(lead_id: int, user=Depends(get_current_user)):
     out = []
     for day, template in FOLLOWUP_DRAFTS.items():
         dedupe = f"{lead_id}:{day}:1"
-        existing = conn.execute("SELECT id FROM followups WHERE dedupe_key=?", (dedupe,)).fetchone()
+        existing = conn.execute("SELECT id FROM followups WHERE dedupe_key=? AND user_id=?",
+                                (dedupe, user["id"])).fetchone()
         if existing:
             continue  # duplicate prevention: same lead + day + cycle already exists
         due = base + timedelta(days=day)
@@ -2183,7 +2344,8 @@ def api_gen_nurture(lead_id: int, user=Depends(get_current_user)):
     out = []
     for day, template in NURTURE_DRAFTS.items():
         dedupe = f"{lead_id}:{day}:9"
-        if conn.execute("SELECT id FROM followups WHERE dedupe_key=?", (dedupe,)).fetchone():
+        if conn.execute("SELECT id FROM followups WHERE dedupe_key=? AND user_id=?",
+                        (dedupe, user["id"])).fetchone():
             continue
         due = base + timedelta(days=day)
         text = template.format(name=lead["name"])
@@ -2302,10 +2464,15 @@ def api_send_followup(body: FollowupSend, user=Depends(get_current_user)):
     if not row:
         conn.close()
         raise HTTPException(404, "Follow-up not found")
-    lead = conn.execute("SELECT * FROM leads WHERE id=?", (row["lead_id"],)).fetchone()
+    lead = conn.execute("SELECT * FROM leads WHERE id=? AND user_id=?",
+                        (row["lead_id"], user["id"])).fetchone()
     if lead and lead["opt_out"]:
         conn.close()
         raise HTTPException(409, "Lead has opted out. Follow-up was not sent.")
+    if lead and lead["sample"]:
+        # Sample leads are examples only. Outreach is never sent for one.
+        conn.close()
+        raise HTTPException(409, "This is a SAMPLE lead, an example only. Follow-ups are never sent for sample leads. Add a real lead to send follow-ups.")
     if row["status"] == "sent":
         conn.close()
         raise HTTPException(409, "This follow-up was already sent. Duplicate send prevented.")
@@ -2436,6 +2603,11 @@ def api_book(body: AppointmentIn, user=Depends(get_current_user)):
     if not lead:
         conn.close()
         raise HTTPException(404, "Lead not found")
+    if lead["sample"]:
+        # Sample leads are examples only. An appointment is a real
+        # commitment with a real seller, so it is never booked for one.
+        conn.close()
+        raise HTTPException(409, "This is a SAMPLE lead, an example only. Appointments are never booked for sample leads. Add a real lead to book an appointment.")
     clash = conn.execute(
         "SELECT id FROM appointments WHERE user_id=? AND status='booked' AND start < ? AND end > ?",
         (user["id"], end.isoformat(), start.isoformat())).fetchone()
@@ -2546,7 +2718,8 @@ def api_cancel(aid: int, body: CancelIn | None = None, user=Depends(get_current_
     # Only move the lead back to Follow-up required if its stage is still
     # "Appointment scheduled". If the user has since moved the lead on
     # (e.g. to Under contract), the stage is left alone.
-    lead = conn.execute("SELECT stage FROM leads WHERE id=?", (row["lead_id"],)).fetchone()
+    lead = conn.execute("SELECT stage FROM leads WHERE id=? AND user_id=?",
+                        (row["lead_id"], user["id"])).fetchone()
     stage_changed = False
     if lead and lead["stage"] == "Appointment scheduled":
         conn.execute("UPDATE leads SET stage='Follow-up required', updated=? WHERE id=?",
@@ -2577,6 +2750,19 @@ def api_conversations(user=Depends(get_current_user)):
 def api_history(conversation: str, user=Depends(get_current_user)):
     conn = db()
     if conversation.isdigit():
+        # By id: a conversation that exists but belongs to another user
+        # is 404, never an empty list that hides the difference. A
+        # conversation that does not exist yet (a brand-new chat) returns
+        # [], so the frontend still shows the welcome screen.
+        own = conn.execute("SELECT id FROM conversations WHERE id=? AND user_id=?",
+                           (int(conversation), user["id"])).fetchone()
+        if not own:
+            exists = conn.execute("SELECT id FROM conversations WHERE id=?",
+                                  (int(conversation),)).fetchone()
+            conn.close()
+            if exists:
+                raise HTTPException(404, "Conversation not found")
+            return []
         rows = conn.execute(
             "SELECT role, text, created FROM messages WHERE conversation_id=? AND user_id=? ORDER BY id",
             (int(conversation), user["id"])).fetchall()
@@ -2601,8 +2787,11 @@ def _rule_engine(text: str, context: dict) -> dict:
                          "and rotate the pasted key at the provider.", "blocked": True,
                 "actions": [], "citations": []}
     if "hot lead" in low or "show my hot" in low:
+        # Real leads only, sorted by actual score. Sample leads (Marcus
+        # Bennett, Denise Carter, ...) are never shown as a user's hot
+        # leads, even when sample data is enabled for a tour.
         rows = conn.execute(
-            "SELECT * FROM leads WHERE user_id=? AND tier='Hot' ORDER BY score DESC",
+            "SELECT * FROM leads WHERE user_id=? AND tier='Hot' AND sample=0 ORDER BY score DESC",
             (user["id"],)).fetchall()
         if rows:
             lines = [f"{r['name']} - {r['property']}, {r['city']} - Hot ({r['score']}/100). "
@@ -2610,7 +2799,17 @@ def _rule_engine(text: str, context: dict) -> dict:
             reply = "Here are your hot leads:\n" + "\n".join(lines) + \
                 "\n\nWant me to draft a follow-up for the first one?"
         else:
-            reply = "No hot leads yet. Want me to qualify a lead for you?"
+            real_n = conn.execute(
+                "SELECT COUNT(*) n FROM leads WHERE user_id=? AND sample=0",
+                (user["id"],)).fetchone()["n"]
+            if real_n == 0:
+                reply = ("You have not added any leads yet, so there are no hot leads to show. "
+                         "Add your first real lead from Leads in the sidebar and I can qualify it. "
+                         "Sample leads are not counted here.")
+            else:
+                reply = (f"You have {real_n} real lead(s) but none of them is Hot yet. "
+                         "Ask me to qualify a lead and I will score it, or add the missing "
+                         "details (motivation, timeline, decision maker) so the score can rise.")
     elif "today" in low or "dashboard" in low or "what should i do" in low or "who do i call" in low:
         dash = _dashboard_data(conn, user)
         c = dash["counts"]
@@ -2656,14 +2855,16 @@ def _rule_engine(text: str, context: dict) -> dict:
             reply = "Your cash buyers:\n" + "\n".join(lines)
         actions = [{"label": "Open Buyers", "action": "buyers"}]
     elif "deal" in low or "mao" in low or "offer" in low:
+        # Real leads only: a sample lead must never be priced as if it
+        # were the user's deal.
         row = conn.execute(
-            "SELECT * FROM leads WHERE user_id=? AND tier='Hot' ORDER BY score DESC",
+            "SELECT * FROM leads WHERE user_id=? AND tier='Hot' AND sample=0 ORDER BY score DESC",
             (user["id"],)).fetchone()
         if not row:
-            row = conn.execute("SELECT * FROM leads WHERE user_id=? ORDER BY score DESC",
+            row = conn.execute("SELECT * FROM leads WHERE user_id=? AND sample=0 ORDER BY score DESC",
                                (user["id"],)).fetchone()
         if not row:
-            reply = "You have no leads yet. Add a lead with an ARV and a repair estimate, then I can price the deal."
+            reply = "You have no real leads yet. Add a lead with an ARV and a repair estimate, then I can price the deal."
         else:
             lead = dict(row)
             d = deal_math(lead)
@@ -2675,14 +2876,16 @@ def _rule_engine(text: str, context: dict) -> dict:
                          f"so MAO is ${d['mao']:,.0f} ({d['formula']}). Offer range ${d['offer_low']:,.0f} to ${d['offer_high']:,.0f}. "
                          f"Verdict: {d['verdict']}. {d['note']}")
     elif "qualify" in low:
+        # Real leads only: qualifying a sample lead would mutate demo
+        # data and present it as the user's own qualified lead.
         row = conn.execute(
-            "SELECT * FROM leads WHERE user_id=? AND score IS NULL ORDER BY id LIMIT 1",
+            "SELECT * FROM leads WHERE user_id=? AND sample=0 AND score IS NULL ORDER BY id LIMIT 1",
             (user["id"],)).fetchone()
         if not row:
-            row = conn.execute("SELECT * FROM leads WHERE user_id=? ORDER BY id LIMIT 1",
+            row = conn.execute("SELECT * FROM leads WHERE user_id=? AND sample=0 ORDER BY id LIMIT 1",
                                (user["id"],)).fetchone()
         if not row:
-            reply = "You have no leads yet. Add a lead first, then I can qualify it."
+            reply = "You have no real leads yet. Add a lead first, then I can qualify it."
         else:
             lead = dict(row)
             score, tier, breakdown = score_lead(lead)
@@ -2749,14 +2952,49 @@ def _rule_engine(text: str, context: dict) -> dict:
     return {"reply": reply, "actions": actions, "citations": citations}
 
 
+def _is_data_question(text: str) -> bool:
+    """True when the message asks about the user's own records, so the
+    deterministic rule engine answers it from the database instead of a
+    live AI model that might paraphrase or invent. Mirrors the rule
+    engine's branches: hot leads, today, weekly report, onboarding,
+    cash buyers, deal / MAO, qualify, follow-ups, appointments, missed
+    leads. Open questions (price, how-to, knowledge base) go to live AI
+    or the KB instead."""
+    low = text.lower()
+    return any(k in low for k in (
+        "hot lead", "show my hot", "today", "dashboard", "what should i do",
+        "who do i call", "weekly", "report", "how did i do", "how am i doing",
+        "onboarding", "getting started", "first steps", "buyer", "cash buyer",
+        "dispo", "deal", "mao", "offer", "qualify", "follow-up", "follow up",
+        "book", "appointment", "missed"))
+
+
+def _live_ai_context(conn, user):
+    """Real, user-owned facts for a live AI provider: real leads only,
+    today's appointments, overdue follow-ups, plan. Sample leads are
+    never included. The live provider may only use these facts; anything
+    not in here it must say it does not know (see app/ai.py)."""
+    dash = _dashboard_data(conn, user)
+    return {
+        "real_lead_count": dash["counts"]["total_leads"],
+        "sample_leads_excluded": dash["counts"]["sample_leads"],
+        "hot_leads": [{"name": l["name"], "score": l.get("score"),
+                       "property": l.get("property"), "city": l.get("city"),
+                       "motivation": l.get("motivation")}
+                      for l in dash["hot_leads"][:5]],
+        "appointments_next_24h": [{"lead_name": a.get("lead_name"), "start": a.get("start")}
+                                  for a in dash["appointments_next_24h"]],
+        "overdue_followups": [{"lead_name": f.get("lead_name"), "day": f.get("day")}
+                              for f in dash["overdue_followups"][:5]],
+        "plan": plan_state(user)["plan"],
+    }
+
+
 @app.post("/api/chat")
 def api_chat(body: ChatIn, user=Depends(get_current_user)):
     text = body.text.strip()
     if not text:
         raise HTTPException(400, "Empty message")
-    if limit_hit(user, "replies"):
-        return JSONResponse({"reply": paywall_message(user, "replies"), "paywall": True},
-                            status_code=402)
     conn = db()
     conv_id = body.conversation_id
     if conv_id is None:
@@ -2776,25 +3014,64 @@ def api_chat(body: ChatIn, user=Depends(get_current_user)):
         if not own:
             conn.close()
             raise HTTPException(404, "Conversation not found")
+    # Idempotency: a client request_id is processed once. A retry or a
+    # double-click with the same id returns the stored reply without
+    # inserting a second user message or consuming usage twice. The
+    # placeholder row is claimed first, so two identical requests
+    # arriving at the same time cannot both process: the second sees
+    # the in-flight row and is told to retry with the same id.
+    request_id = (body.request_id or "").strip() or None
+    if request_id:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO chat_requests (request_id, user_id, conversation_id,"
+            " conversation, reply, created) VALUES (?,?,?,?,NULL,?)",
+            (request_id, user["id"], conv_id, body.conversation, datetime.now().isoformat()))
+        conn.commit()
+        if cur.rowcount == 0:
+            stored = conn.execute(
+                "SELECT reply FROM chat_requests WHERE request_id=? AND user_id=?",
+                (request_id, user["id"])).fetchone()
+            conn.close()
+            if stored and stored["reply"]:
+                return json.loads(stored["reply"])
+            return JSONResponse(
+                {"ok": False, "retry": True,
+                 "detail": "This message is already being processed. Retry with the same request id."},
+                status_code=409)
+    if limit_hit(user, "replies"):
+        if request_id:
+            conn.execute("DELETE FROM chat_requests WHERE request_id=? AND user_id=?",
+                         (request_id, user["id"]))
+            conn.commit()
+        conn.close()
+        return JSONResponse({"reply": paywall_message(user, "replies"), "paywall": True},
+                            status_code=402)
     conn.execute("INSERT INTO messages (conversation_id, conversation, user_id, role, text, created)"
                  " VALUES (?,?,?,?,?,?)",
                  (conv_id, body.conversation, user["id"], "user", text, datetime.now().isoformat()))
     conn.commit()
-    # Live AI first when configured (or in test mode); the built-in
-    # rule-based agent is always the fallback. A live failure never
-    # breaks chat: it falls back and reports live_ai_error.
-    live_provider = get_live_provider()
+    # Data questions about the user's own records are always answered by
+    # the deterministic rule engine, from the database. A live AI model
+    # only answers open questions, and only with the user's real data in
+    # its context, so it cannot invent leads, prices, or results. A live
+    # failure never breaks chat: it falls back and reports live_ai_error.
     live_error = None
     agent_label = "Built-in agent"
-    if live_provider is not None:
-        try:
-            result = live_provider.generate(user_text=text, context={"conn": conn, "user": user})
-            agent_label = "Live AI (test mode)" if getattr(live_provider, "test_mode", False) else f"Live AI ({live_provider.provider})"
-        except Exception as e:
-            live_error = str(e)[:300]
-            result = BuiltinProvider(_rule_engine).generate(user_text=text, context={"conn": conn, "user": user})
-    else:
+    if _is_data_question(text):
         result = BuiltinProvider(_rule_engine).generate(user_text=text, context={"conn": conn, "user": user})
+    else:
+        live_provider = get_live_provider()
+        if live_provider is not None:
+            try:
+                result = live_provider.generate(
+                    user_text=text,
+                    context={"conn": conn, "user": user, "data": _live_ai_context(conn, user)})
+                agent_label = "Live AI (test mode)" if getattr(live_provider, "test_mode", False) else f"Live AI ({live_provider.provider})"
+            except Exception as e:
+                live_error = str(e)[:300]
+                result = BuiltinProvider(_rule_engine).generate(user_text=text, context={"conn": conn, "user": user})
+        else:
+            result = BuiltinProvider(_rule_engine).generate(user_text=text, context={"conn": conn, "user": user})
     conn.execute("INSERT INTO messages (conversation_id, conversation, user_id, role, text, created)"
                  " VALUES (?,?,?,?,?,?)",
                  (conv_id, body.conversation, user["id"], "assistant", result["reply"],
@@ -2808,6 +3085,13 @@ def api_chat(body: ChatIn, user=Depends(get_current_user)):
             "citations": result.get("citations", []),
             "conversation_id": conv_id, "agent": agent_label,
             "usage": today_usage(user["id"]), "plan": plan_state(user)}
+    if request_id:
+        out["request_id"] = request_id
+        conn = db()
+        conn.execute("UPDATE chat_requests SET reply=? WHERE request_id=? AND user_id=?",
+                     (json.dumps(out), request_id, user["id"]))
+        conn.commit()
+        conn.close()
     if live_error:
         out["live_ai_error"] = live_error
         out["note"] = "Live AI failed, so the built-in agent answered instead."
@@ -2898,6 +3182,8 @@ class EsignIn(BaseModel):
 def _send_direct_message(conn, user, lead, channel: str, body: str, template_id: str | None,
                          followup_id: int | None = None):
     """Shared draft-first send for direct SMS / WhatsApp messages."""
+    if lead["sample"]:
+        raise HTTPException(409, "This is a SAMPLE lead, an example only. Messages are never sent for sample leads.")
     if lead["opt_out"]:
         raise HTTPException(409, "Lead has opted out. Message was not sent.")
     if not body.strip():
@@ -3015,7 +3301,8 @@ def api_messaging_opt_out(body: dict, user=Depends(get_current_user)):
     if not lead:
         conn.close()
         raise HTTPException(404, "Lead not found")
-    conn.execute("UPDATE leads SET opt_out=1, updated=? WHERE id=?", (datetime.now().isoformat(), lead_id))
+    conn.execute("UPDATE leads SET opt_out=1, updated=? WHERE id=? AND user_id=?",
+                 (datetime.now().isoformat(), lead_id, user["id"]))
     _history(conn, lead_id, user["id"], "opt_out", "0", "1", "opted out of SMS / WhatsApp (STOP or user request)")
     conn.commit()
     conn.close()
@@ -3158,7 +3445,8 @@ def api_sync_calendar(aid: int, user=Depends(get_current_user)):
         return JSONResponse({"ok": False, "sync": "internal_only",
                              "note": "Google Calendar is not connected. Connect Gmail first, then retry."},
                             status_code=501)
-    lead = conn.execute("SELECT * FROM leads WHERE id=?", (row["lead_id"],)).fetchone()
+    lead = conn.execute("SELECT * FROM leads WHERE id=? AND user_id=?",
+                        (row["lead_id"], user["id"])).fetchone()
     try:
         ev = gmail_mod.create_calendar_event(
             conn, user["id"],
@@ -3322,10 +3610,14 @@ def api_gmail_send(body: GmailSendIn, user=Depends(get_current_user)):
         conn = db()
         frow = conn.execute("SELECT * FROM followups WHERE id=? AND user_id=?", (body.followup_id, user["id"])).fetchone()
         if frow:
-            lead = conn.execute("SELECT * FROM leads WHERE id=?", (frow["lead_id"],)).fetchone()
+            lead = conn.execute("SELECT * FROM leads WHERE id=? AND user_id=?",
+                                (frow["lead_id"], user["id"])).fetchone()
             if lead and lead["opt_out"]:
                 conn.close()
                 raise HTTPException(409, "Lead has opted out. Message was NOT sent.")
+            if lead and lead["sample"]:
+                conn.close()
+                raise HTTPException(409, "This is a SAMPLE lead, an example only. Messages are never sent for sample leads.")
             if frow["status"] == "sent":
                 conn.close()
                 raise HTTPException(409, "This follow-up was already sent. Duplicate send prevented.")

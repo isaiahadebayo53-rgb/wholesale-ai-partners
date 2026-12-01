@@ -1,4 +1,4 @@
-# Wholesale AI Partners — Python version (v2.6.0, live providers in code, 2026-12-01)
+# Wholesale AI Partners — Python version (v2.7.0, audit repair, 2026-12-01)
 
 A working Python + FastAPI build of Wholesale AI Partners, from the master
 prompt at `~/workspace/client-acquisition/wholesale-ai-partners-master-prompt.md`
@@ -98,6 +98,54 @@ All five known defects from the feature inventory, tested in `test_api.py`
 Schema v3 migrates a v2 database in place (adds `cancel_reason` /
 `cancelled_at` to appointments, keeps all rows). Verified on a genuine
 v2 database.
+## What v2.7.0 fixed (2026-12-01, audit repair, no live services added)
+
+The user asked why Marcus Bennett kept showing up when typing fast, and
+for a full audit. The causes were in the code, not only the frontend:
+
+- **Sample leads are opt-in only.** Registration no longer seeds the six
+  SAMPLE leads. A new account starts empty. Samples appear only when the
+  user enables sample data in Settings (`POST /api/settings/sample-data`),
+  and turning it off deletes them. Every chat answer, dashboard count,
+  report, and deal price uses real leads only (`sample=0`); a sample lead
+  can never be sent a follow-up, messaged, or booked an appointment for
+  (409). Sample follow-ups and appointments never reach Today.
+- **Chat is idempotent.** Every send carries a client `request_id`
+  (stored in the new `chat_requests` table). A retry or double-click
+  returns the stored reply without a second user message or a second
+  usage bump. The frontend disables Send while a request is in flight,
+  uses an AbortController with a 60-second timeout, renders replies with
+  DOM nodes (no `innerHTML +=` re-parse), and only renders a reply while
+  it is still the latest request for the conversation on screen, so a
+  delayed reply never overwrites a newer one or leaks into another chat.
+  Conversations open by id, not by title string.
+- **Leads are scored at creation.** A new lead gets its deterministic
+  BANT score and tier at insert, so "Show my hot leads" finds it at once
+  instead of waiting for an explicit Qualify.
+- **Data questions use the rule engine; live AI gets real data.** Chat
+  routes questions about the user's own records (hot leads, today,
+  deals, weekly report, buyers, qualify, appointments) to the
+  deterministic rule engine. A live provider only answers open questions,
+  and only with the user's real data (real leads, today's appointments,
+  overdue follow-ups) in its system prompt, with an explicit instruction
+  to use only those facts.
+- **Trial truth.** `plan_state` no longer resurrects a cancelled or
+  expired plan into a trial inside the 3-day window. `/api/plan` returns
+  the genuine trial start/expiry dates, days and hours left, billing
+  period, and remaining free usage. Pro never expires after 3 days.
+- **Paystack hardening.** The `subscription.create` webhook now verifies
+  the fetched subscription's customer email matches the account, and
+  `_activate_pro` never moves a subscription code onto another user's
+  account. Test transport has a `-wrongcustomer` marker for this.
+- **Ownership on every query.** Lead history, follow-up and appointment
+  lead lookups, dedupe checks, Gmail send, calendar sync, and opt-out
+  are all scoped by the authenticated user's id. History by conversation
+  id returns 404 for another user's conversation.
+
+Schema v10 migrates a v9 database in place (adds
+`users.sample_data_enabled` and the `chat_requests` table, keeps all
+rows). Verified on a simulated v9 database.
+
 ## What v2.6 added (2026-12-01, live providers implemented in code, no live keys set)
 
 The user asked to "implement it all now". Everything that can be done
@@ -312,9 +360,10 @@ cd wholesale-ai-partners-python
 
 Then open http://127.0.0.1:8000 — register an account first (email + a
 password of at least 8 characters). The SQLite database (`app/data.db`)
-is created on first run and seeded with the six SAMPLE leads for each
-new user. `run.sh` creates a virtualenv (`.venv`), installs the
-requirements, and starts uvicorn with reload. Python 3.11+ required.
+is created on first run. A new account starts empty: no sample leads are
+added unless the user turns sample data on in Settings, which adds the
+six clearly labelled SAMPLE leads for a tour. `run.sh` creates a virtualenv
+(`.venv`), installs the requirements, and starts uvicorn with reload. Python 3.11+ required.
 
 Manual run, without the script:
 
@@ -348,16 +397,20 @@ python3 test_api.py
 ```
 
 Starts the real server on port 8001 with a fresh database and runs
-241 checks over HTTP: auth and isolation, the six sample scores,
-qualification consistency, manual-score protection, chat and KB
-citations, follow-up duplicate/opt-out/scheduler behaviour,
-appointment double-booking/reschedule/cancel, the 24 integrations,
-free-plan limits (5/2/0), demo upgrade, Paystack subscription
-(initialize / callback / webhook signature / idempotency / cancel,
-test transport only), and persistence after a
-server restart. Last run: **290 passed, 0 failed** (2026-12-01, v2.4.0).
-A v1 database was also migrated by hand and verified: old leads,
-messages and usage counts survive under a non-login legacy user.
+460 checks over HTTP: auth and isolation, sample-data opt-in/opt-out,
+the six sample scores, qualification consistency, manual-score
+protection, chat and KB citations, chat request-id idempotency and
+fast-consecutive-message ordering, trial truth (genuine dates, no
+resurrection, Pro never expires after 3 days), follow-up
+duplicate/opt-out/scheduler behaviour, appointment double-booking /
+reschedule / cancel, sample-lead send and booking blocks, the 24
+integrations, free-plan limits (5/2/0), demo upgrade, Paystack
+subscription (initialize / callback / webhook signature / idempotency /
+cancel / wrong-plan / wrong-customer, test transport only), and
+persistence after a server restart. Last run: **460 passed, 0 failed**
+(2026-12-01, v2.7.0). A v9 database was also migrated by hand and
+verified: schema v10 applies, rows preserved, new table and column
+created.
 
 ## API (all under `/api/`, auth required except health and auth)
 
@@ -365,8 +418,9 @@ messages and usage counts survive under a non-login legacy user.
 |---|---|
 | `GET /api/health`, `GET /api/ai/status` | Health, AI provider status (builtin, live_ai false) |
 | `POST /api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `GET /api/auth/me` | Accounts, Bearer sessions |
-| `GET /api/plan` | Plan, trial days left, usage today, reset time |
-| `POST /api/chat` | Chat. Body `{"text": "...", "conversation_id": 1}` |
+| `GET /api/plan` | Plan, genuine trial start/expiry dates, days and hours left, billing period, usage today, remaining free usage, reset time |
+| `POST /api/settings/sample-data` | Turn sample data on/off for the caller's account only. On adds the six SAMPLE leads; off deletes them. |
+| `POST /api/chat` | Chat. Body `{"text": "...", "conversation_id": 1, "request_id": "uuid"}`. The same request_id is never processed twice. |
 | `GET /api/chat/{conversation_id}`, `GET /api/conversations` | Chat history, conversation list |
 | `GET /api/leads`, `POST /api/leads`, `GET/PATCH /api/leads/{id}` | List / add / update leads (filters: sample, q, stage, tier, needs_attention) |
 | `POST /api/leads/{id}/qualify`, `POST /api/leads/{id}/score` | BANT score a lead / manual score with reason |

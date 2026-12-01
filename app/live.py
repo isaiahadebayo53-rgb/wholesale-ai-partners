@@ -109,8 +109,15 @@ def record_outbound(conn, user_id: int, provider: str, channel: str, to: str,
     return cur.lastrowid
 
 
-def lead_opted_out(conn, lead_id: int) -> bool:
-    row = conn.execute("SELECT opt_out FROM leads WHERE id=?", (lead_id,)).fetchone()
+def lead_opted_out(conn, lead_id: int, user_id: int | None = None) -> bool:
+    """True when the lead has opted out. Pass the caller's user_id so
+    the check can never read another user's lead: without it the row
+    is only trusted when the caller already proved ownership."""
+    if user_id is not None:
+        row = conn.execute("SELECT opt_out FROM leads WHERE id=? AND user_id=?",
+                           (lead_id, user_id)).fetchone()
+    else:
+        row = conn.execute("SELECT opt_out FROM leads WHERE id=?", (lead_id,)).fetchone()
     return bool(row and row["opt_out"])
 
 

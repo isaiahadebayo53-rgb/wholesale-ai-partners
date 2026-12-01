@@ -1,4 +1,4 @@
-"""End-to-end tests for Wholesale AI Partners v2.
+"""End-to-end tests for Wholesale AI Partners v2.7.0 (audit repair).
 
 Runs the real FastAPI server on port 8001 with a fresh SQLite DB and
 exercises it over HTTP with the standard library only.
@@ -105,7 +105,7 @@ def main():
             return 1
 
         code, health = req("GET", "/api/health", expect=200)
-        check("health version 2.6.0, schema 9", health.get("version") == "2.6.0" and health.get("schema_version") == 9, str(health))
+        check("health version 2.7.0, schema 10", health.get("version") == "2.7.0" and health.get("schema_version") == 10, str(health))
         # --- Gmail module unit checks (no network, no real Google call)
         sys.path.insert(0, ROOT)
         from app import gmail as gm
@@ -130,14 +130,29 @@ def main():
         req("GET", "/api/leads", expect=401)
         check("unauthenticated leads rejected", True)
 
-        # --- user A registers, gets the six SAMPLE leads
+        # --- user A registers: empty account, no sample leads by default
         code, reg = req("POST", "/api/auth/register", body={
             "email": "a@test.example", "password": "password123", "name": "A Wholesaler"}, expect=200)
         tok_a = reg["token"]
         check("register returns token + trial", reg.get("user", {}).get("plan") == "trial", str(reg))
+        code, leads0 = req("GET", "/api/leads", token=tok_a, expect=200)
+        check("new account starts empty, no sample leads seeded",
+              leads0 == [], str(leads0))
+        code, plan_a0 = req("GET", "/api/plan", token=tok_a, expect=200)
+        check("new trial shows genuine dates: started today, expires in 3 days",
+              plan_a0.get("plan") == "trial" and plan_a0.get("trial_days_left") == 3
+              and plan_a0.get("trial_started") == datetime.now().date().isoformat()
+              and plan_a0.get("trial_expires") == (datetime.now().date() + timedelta(days=3)).isoformat()
+              and plan_a0.get("billing_period", {}).get("kind") == "trial", str(plan_a0))
+        # A explicitly enables sample data, the only way samples appear.
+        code, samp = req("POST", "/api/settings/sample-data", token=tok_a,
+                         body={"enabled": True}, expect=200)
+        check("sample data opt-in adds six SAMPLE leads",
+              samp.get("sample_data_enabled") is True and samp.get("sample_leads") == 6, str(samp))
         code, leads = req("GET", "/api/leads", token=tok_a, expect=200)
         scores = {l["name"]: l["score"] for l in leads}
-        check("six sample leads seeded", len(leads) == 6 and all(l["sample"] == 1 for l in leads), str(scores))
+        check("six sample leads present after opt-in, all flagged SAMPLE",
+              len(leads) == 6 and all(l["sample"] == 1 for l in leads), str(scores))
         check("sample scores exact 92/86/74/68/47/32",
               scores == {"Marcus Bennett": 92, "Denise Carter": 86, "James Okafor": 74,
                          "Sarah Mitchell": 68, "Robert Nguyen": 47, "Linda Brooks": 32}, str(scores))
@@ -145,12 +160,21 @@ def main():
               {l["name"]: l["tier"] for l in leads}["Marcus Bennett"] == "Hot"
               and {l["name"]: l["tier"] for l in leads}["Linda Brooks"] == "Cold", str(scores))
 
-        # --- isolation: user B sees only their own leads
+        # --- isolation: user B starts empty too, never sees A's leads
         code, reg_b = req("POST", "/api/auth/register", body={
             "email": "b@test.example", "password": "password123", "name": "B"}, expect=200)
         tok_b = reg_b["token"]
+        code, leads_b0 = req("GET", "/api/leads", token=tok_b, expect=200)
+        check("user B starts empty, sees none of user A's leads", leads_b0 == [], str(leads_b0))
+        code, chat_b = req("POST", "/api/chat", token=tok_b,
+                           body={"text": "Show my hot leads", "conversation": "main"}, expect=200)
+        check("user B with no leads is told so, never shown Marcus Bennett",
+              "have not added any leads yet" in chat_b.get("reply", "")
+              and "Marcus Bennett" not in chat_b.get("reply", ""), chat_b.get("reply", "")[:200])
+        code, samp_b = req("POST", "/api/settings/sample-data", token=tok_b,
+                           body={"enabled": True}, expect=200)
         code, leads_b = req("GET", "/api/leads", token=tok_b, expect=200)
-        check("user B has own 6 samples only", len(leads_b) == 6, str(len(leads_b)))
+        check("user B has own 6 samples only after opt-in", len(leads_b) == 6, str(len(leads_b)))
         marcus_b = [l for l in leads_b if l["name"] == "Marcus Bennett"][0]
         check("sample lead ids differ per user (isolation)",
               marcus_b["id"] != [l for l in leads if l["name"] == "Marcus Bennett"][0]["id"], "")
@@ -192,8 +216,10 @@ def main():
         # --- chat: hot leads + conversation persistence
         code, chat = req("POST", "/api/chat", token=tok_a,
                          body={"text": "Show my hot leads", "conversation": "main"}, expect=200)
-        check("chat lists hot leads", "Marcus Bennett" in chat.get("reply", "")
-              and "Denise Carter" in chat.get("reply", ""), chat.get("reply", "")[:200])
+        check("chat hot leads is honest: no Hot real lead yet, never a sample lead",
+              "none of them is Hot yet" in chat.get("reply", "")
+              and "Marcus Bennett" not in chat.get("reply", "")
+              and "Denise Carter" not in chat.get("reply", ""), chat.get("reply", "")[:200])
         check("chat labels agent as Built-in", chat.get("agent") == "Built-in agent", str(chat.get("agent")))
         conv_id = chat["conversation_id"]
         code, hist = req("GET", f"/api/chat/{conv_id}", token=tok_a, expect=200)
@@ -253,30 +279,40 @@ def main():
         code, fus_list = req("GET", "/api/followups?status=overdue", token=tok_a, expect=200)
         check("overdue follow-ups listed", len(fus_list) >= 2, str(len(fus_list)))
 
+        # Appointments are real commitments: they are booked for a real
+        # lead, never for a SAMPLE lead (Marcus is sample-only here).
+        code, appt_lead = req("POST", "/api/leads", token=tok_a, body={
+            "name": "Appt Seller", "property": "8 Appt St", "city": "Houston",
+            "motivation": "Inherited house, wants to sell fast", "timeline": "This week",
+            "condition": "Needs repairs", "price": "Below market, flexible",
+            "asking_price": 129000, "estimated_value": 130000,
+            "decision_maker": "Yes", "phone": "+1 713 555 0003", "channel": "WhatsApp"}, expect=200)
+        check("real lead created for appointment tests, not SAMPLE",
+              appt_lead.get("sample") is False, str(appt_lead))
         # --- appointments: book, double-book 409, reschedule, cancel, past 400
         start = (datetime.now() + timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
         code, appt = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"], "start": start.isoformat(), "mode": "Phone call"}, expect=200)
+            "lead_id": appt_lead["id"], "start": start.isoformat(), "mode": "Phone call"}, expect=200)
         check("appointment booked, internal only", appt.get("sync") == "internal_only", str(appt))
         aid = appt["id"]
         code, clash = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"], "start": start.isoformat(), "mode": "Phone call"}, expect=409)
+            "lead_id": appt_lead["id"], "start": start.isoformat(), "mode": "Phone call"}, expect=409)
         check("double booking blocked (409)", code == 409, str(clash))
         start2 = start + timedelta(hours=2)
         code, res = req("POST", f"/api/appointments/{aid}/reschedule", token=tok_a,
-                        body={"lead_id": marcus["id"], "start": start2.isoformat()}, expect=200)
+                        body={"lead_id": appt_lead["id"], "start": start2.isoformat()}, expect=200)
         check("appointment rescheduled", res.get("start") == start2.isoformat(), str(res))
         code, clash2 = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"], "start": start2.isoformat(), "mode": "Phone call"}, expect=409)
+            "lead_id": appt_lead["id"], "start": start2.isoformat(), "mode": "Phone call"}, expect=409)
         check("rescheduled slot still blocks overlap", code == 409, str(clash2))
         code, past = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"],
+            "lead_id": appt_lead["id"],
             "start": (datetime.now() - timedelta(days=1)).isoformat()}, expect=400)
         check("past appointment rejected (400)", code == 400, str(past))
         code, canc = req("POST", f"/api/appointments/{aid}/cancel", token=tok_a, expect=200)
         check("appointment cancelled, lead back to follow-up",
               canc.get("status") == "cancelled", str(canc))
-        code, got_m = req("GET", f"/api/leads/{marcus['id']}", token=tok_a, expect=200)
+        code, got_m = req("GET", f"/api/leads/{appt_lead['id']}", token=tok_a, expect=200)
         check("cancelled appointment moves lead to Follow-up required",
               got_m.get("stage") == "Follow-up required", str(got_m.get("stage")))
 
@@ -324,18 +360,18 @@ def main():
         # --- BUG FIX 2: appointments, adjacency, self-exclusion, cancel stage rule
         base_day = (datetime.now() + timedelta(days=5)).replace(hour=10, minute=15, second=0, microsecond=0)
         code, ap1 = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"], "start": base_day.isoformat(), "mode": "Phone call"}, expect=200)
+            "lead_id": appt_lead["id"], "start": base_day.isoformat(), "mode": "Phone call"}, expect=200)
         check("10:15 appointment booked", ap1.get("id") is not None, str(ap1))
         code, ap_1030 = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"], "start": (base_day + timedelta(minutes=15)).isoformat(),
+            "lead_id": appt_lead["id"], "start": (base_day + timedelta(minutes=15)).isoformat(),
             "mode": "Phone call"}, expect=409)
         check("10:30 overlaps 10:15-10:45 and is blocked (409)", code == 409, str(ap_1030))
         code, ap_1045 = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"], "start": (base_day + timedelta(minutes=30)).isoformat(),
+            "lead_id": appt_lead["id"], "start": (base_day + timedelta(minutes=30)).isoformat(),
             "mode": "Phone call"}, expect=200)
         check("10:45 adjacent to 10:15-10:45 is allowed", code == 200, str(ap_1045))
         code, res_same = req("POST", f"/api/appointments/{ap_1045['id']}/reschedule", token=tok_a,
-                             body={"lead_id": marcus["id"],
+                             body={"lead_id": appt_lead["id"],
                                    "start": (base_day + timedelta(minutes=30)).isoformat()}, expect=200)
         check("reschedule to same time does not clash with itself", code == 200, str(res_same))
         # Past times are judged in the user's zone (America/New_York);
@@ -343,7 +379,7 @@ def main():
         from zoneinfo import ZoneInfo
         ny_now = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
         code, res_past = req("POST", f"/api/appointments/{ap_1045['id']}/reschedule", token=tok_a,
-                             body={"lead_id": marcus["id"],
+                             body={"lead_id": appt_lead["id"],
                                    "start": (ny_now - timedelta(hours=1)).isoformat()}, expect=400)
         check("reschedule to the past rejected (400)", code == 400, str(res_past))
         code, canc1 = req("POST", f"/api/appointments/{ap1['id']}/cancel", token=tok_a,
@@ -359,13 +395,13 @@ def main():
         check("double cancel rejected (409)", code == 409, str(canc_again))
         # Cancel must NOT pull a lead back if it has moved on since booking.
         code, ap3 = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"],
+            "lead_id": appt_lead["id"],
             "start": (datetime.now() + timedelta(days=6)).replace(minute=0, second=0, microsecond=0).isoformat(),
             "mode": "Phone call"}, expect=200)
-        req("PATCH", f"/api/leads/{marcus['id']}", token=tok_a, body={"stage": "Under contract"})
+        req("PATCH", f"/api/leads/{appt_lead['id']}", token=tok_a, body={"stage": "Under contract"})
         code, canc2 = req("POST", f"/api/appointments/{ap3['id']}/cancel", token=tok_a,
                           body={"reason": "Deal fell through"}, expect=200)
-        code, got_m2 = req("GET", f"/api/leads/{marcus['id']}", token=tok_a, expect=200)
+        code, got_m2 = req("GET", f"/api/leads/{appt_lead['id']}", token=tok_a, expect=200)
         check("cancel leaves stage alone when lead moved to Under contract",
               canc2.get("stage_changed") is False and got_m2.get("stage") == "Under contract",
               str((canc2, got_m2.get("stage"))))
@@ -373,7 +409,7 @@ def main():
         # (America/New_York, UTC-5; the VM clock is UTC, so "an hour ago
         # in VM time" is still future in New York).
         code, past_tz = req("POST", "/api/appointments", token=tok_a, body={
-            "lead_id": marcus["id"],
+            "lead_id": appt_lead["id"],
             "start": (ny_now - timedelta(minutes=5)).isoformat(),
             "timezone": "America/New_York"}, expect=400)
         check("past appointment in user timezone rejected (400)", code == 400, str(past_tz))
@@ -634,6 +670,16 @@ def main():
         conn.close()
         check("wrong-plan subscription recorded as pending",
               pend is not None and pend[0] == "pending", str(pend))
+        wh_wrong_cust = json.dumps({"event": "subscription.create", "data": {
+            "subscription_code": "SUB_x-wrongcustomer", "status": "active",
+            "customer": {"email": "g@test.example"},
+            "next_payment_date": "2026-12-30T00:00:00"}}).encode()
+        code, wh_wc = req_raw("POST", "/api/subscription/paystack/webhook", wh_wrong_cust,
+                             {"Paystack-Signature": ps.sign_test_webhook(wh_wrong_cust, "test-webhook-secret")})
+        check("wrong-customer subscription.create returns 200 without granting Pro", code == 200, str(wh_wc))
+        code, plan_g2 = req("GET", "/api/plan", token=tok_g, expect=200)
+        check("wrong-customer subscription.create does NOT grant Pro",
+              plan_g2.get("plan") != "pro", str(plan_g2))
         code, reg_h = req("POST", "/api/auth/register", body={
             "email": "h@test.example", "password": "password123", "name": "H Wholesaler"}, expect=200)
         tok_h = reg_h["token"]
@@ -704,12 +750,17 @@ def main():
               and dash["appointments_next_24h"][0].get("reminder_24h") is True
               and len(dash.get("next_actions", [])) >= 1, str(dash.get("counts")))
         check("Today dashboard reports sample leads separately, not as real leads",
-              dash.get("counts", {}).get("sample_leads") == 6
+              dash.get("counts", {}).get("sample_leads") == 0
               and dash.get("counts", {}).get("total_leads") == 1, str(dash.get("counts")))
         code, chat_dash = req("POST", "/api/chat", token=tok_i,
                               body={"text": "What should I do today?", "conversation": "main"}, expect=200)
         check("chat 'what should I do today' answers from the dashboard",
               "hot leads" in chat_dash.get("reply", "").lower(), str(chat_dash.get("reply")))
+        code, chat_hot_i = req("POST", "/api/chat", token=tok_i,
+                               body={"text": "Show my hot leads", "conversation": "main"}, expect=200)
+        check("chat lists the user's real hot lead, never a sample lead",
+              "Deal Seller" in chat_hot_i.get("reply", "")
+              and "Marcus Bennett" not in chat_hot_i.get("reply", ""), chat_hot_i.get("reply", "")[:200])
 
         # --- v2.5.0 competitor-research round 2 (same fresh user I)
         code, dash2 = req("GET", "/api/dashboard/today", token=tok_i, expect=200)
@@ -941,6 +992,156 @@ def main():
               and rep1.get("cost_per_contract_by_source", {}).get("PPC", {}).get("cost_per_contract_minor") == 50000,
               str(rep1.get("cost_per_contract_by_source")))
 
+        # --- v2.7.0 audit repair: isolation, idempotent chat, trial truth
+        # Fresh user J: empty account, honest empty-state answers.
+        code, reg_j = req("POST", "/api/auth/register", body={
+            "email": "j@test.example", "password": "password123", "name": "J Wholesaler"}, expect=200)
+        tok_j = reg_j["token"]
+        code, plan_j = req("GET", "/api/plan", token=tok_j, expect=200)
+        check("audit: trial plan carries started/expires/days-left/billing period",
+              plan_j.get("plan") == "trial" and plan_j.get("trial_days_left") == 3
+              and plan_j.get("trial_expires") == (datetime.now().date() + timedelta(days=3)).isoformat()
+              and plan_j.get("billing_period", {}).get("kind") == "trial"
+              and plan_j.get("usage_remaining") is None, str(plan_j))
+        code, chat_j = req("POST", "/api/chat", token=tok_j,
+                           body={"text": "Show my hot leads", "conversation": "main",
+                                 "request_id": "audit-j-hot-1"}, expect=200)
+        check("audit: empty account hot-leads answer names no sample lead",
+              "have not added any leads yet" in chat_j.get("reply", "")
+              and "Marcus Bennett" not in chat_j.get("reply", ""), chat_j.get("reply", "")[:200])
+        check("audit: chat response echoes the request id",
+              chat_j.get("request_id") == "audit-j-hot-1", str(chat_j.get("request_id")))
+        code, chat_j2 = req("POST", "/api/chat", token=tok_j,
+                            body={"text": "Price this deal", "conversation": "main",
+                                  "request_id": "audit-j-deal-1"}, expect=200)
+        check("audit: empty account deal answer names no sample lead and no price",
+              "no real leads yet" in chat_j2.get("reply", "")
+              and "Marcus Bennett" not in chat_j2.get("reply", "")
+              and "MAO" not in chat_j2.get("reply", ""), chat_j2.get("reply", "")[:200])
+        # Idempotency: same request id twice = one message, one reply, one usage bump.
+        code, plan_j1 = req("GET", "/api/plan", token=tok_j, expect=200)
+        used_before = plan_j1.get("usage", {}).get("replies", 0)
+        code, idem1 = req("POST", "/api/chat", token=tok_j,
+                          body={"text": "What is the price and trial?", "conversation": "main",
+                                "request_id": "audit-j-idem-1"}, expect=200)
+        code, idem2 = req("POST", "/api/chat", token=tok_j,
+                          body={"text": "What is the price and trial?", "conversation": "main",
+                                "request_id": "audit-j-idem-1"}, expect=200)
+        check("audit: retried request id returns the same reply",
+              idem1.get("reply") == idem2.get("reply")
+              and idem1.get("request_id") == "audit-j-idem-1", str(idem2.get("reply", "")[:100]))
+        code, plan_j2 = req("GET", "/api/plan", token=tok_j, expect=200)
+        check("audit: retried request id bumps usage only once",
+              plan_j2.get("usage", {}).get("replies", 0) == used_before + 1, str(plan_j2.get("usage")))
+        code, hist_j = req("GET", f"/api/chat/{idem1['conversation_id']}", token=tok_j, expect=200)
+        check("audit: retried request id inserts only one user message",
+              sum(1 for m in hist_j if m["role"] == "user" and m["text"] == "What is the price and trial?") == 1,
+              str(len(hist_j)))
+        # Fast consecutive messages: each gets its own correct reply, in order.
+        code, fast1 = req("POST", "/api/chat", token=tok_j,
+                          body={"text": "Show my hot leads", "conversation": "main",
+                                "request_id": "audit-j-fast-1"}, expect=200)
+        code, fast2 = req("POST", "/api/chat", token=tok_j,
+                          body={"text": "What should I do today?", "conversation": "main",
+                                "request_id": "audit-j-fast-2"}, expect=200)
+        check("audit: fast consecutive messages get different, correct replies",
+              "have not added any leads yet" in fast1.get("reply", "")
+              and fast2.get("reply", "").startswith("Today:"), str((fast1.get("reply", "")[:80], fast2.get("reply", "")[:80])))
+        code, hist_j2 = req("GET", f"/api/chat/{fast1['conversation_id']}", token=tok_j, expect=200)
+        check("audit: history pairs each reply with its own message, in order",
+              len(hist_j2) >= 4 and hist_j2[-4]["text"].startswith("Show my hot leads")
+              and hist_j2[-3]["text"].startswith("You have not added any leads yet")
+              and hist_j2[-2]["text"].startswith("What should I do today?")
+              and hist_j2[-1]["text"].startswith("Today:"), str([(m["role"], m["text"][:40]) for m in hist_j2]))
+        # Cross-user conversation isolation.
+        code, hist_x = req("GET", f"/api/chat/{fast1['conversation_id']}", token=tok_a)
+        check("audit: another user cannot read this conversation (404)", code == 404, str(hist_x))
+        code, conv_x = req("POST", "/api/chat", token=tok_a,
+                           body={"text": "hello", "conversation_id": fast1["conversation_id"]})
+        check("audit: another user cannot post into this conversation (404)", code == 404, str(conv_x))
+        # Sample data opt-in, then real-only answers, then opt-out removal.
+        code, samp_j = req("POST", "/api/settings/sample-data", token=tok_j,
+                           body={"enabled": True}, expect=200)
+        check("audit: sample opt-in adds six SAMPLE leads",
+              samp_j.get("sample_leads") == 6, str(samp_j))
+        code, dash_j = req("GET", "/api/dashboard/today", token=tok_j, expect=200)
+        check("audit: dashboard counts samples separately, never as real leads",
+              dash_j.get("counts", {}).get("total_leads") == 0
+              and dash_j.get("counts", {}).get("sample_leads") == 6
+              and dash_j.get("counts", {}).get("hot") == 0, str(dash_j.get("counts")))
+        code, rep_j = req("GET", "/api/reports/weekly", token=tok_j, expect=200)
+        check("audit: weekly report counts zero real leads with samples on",
+              rep_j.get("total_real_leads") == 0 and rep_j.get("leads_added_7d") == 0, str(rep_j))
+        code, leads_j = req("GET", "/api/leads", token=tok_j, expect=200)
+        marcus_j = [l for l in leads_j if l["name"] == "Marcus Bennett"][0]
+        code, chat_j3 = req("POST", "/api/chat", token=tok_j,
+                            body={"text": "Show my hot leads", "conversation": "main",
+                                  "request_id": "audit-j-hot-2"}, expect=200)
+        check("audit: hot leads stay real-only even with samples enabled",
+              "Marcus Bennett" not in chat_j3.get("reply", ""), chat_j3.get("reply", "")[:200])
+        # Sample leads can be drafted for, but never sent to or booked for.
+        code, fus_j = req("POST", f"/api/followups/generate/{marcus_j['id']}", token=tok_j, expect=200)
+        code, appr_j = req("POST", f"/api/followups/{fus_j[0]['id']}/approve", token=tok_j, expect=200)
+        code, send_j = req("POST", "/api/followups/send", token=tok_j,
+                           body={"followup_id": fus_j[0]["id"], "approve": True}, expect=409)
+        check("audit: follow-up send to a SAMPLE lead blocked (409)",
+              code == 409, str(send_j))
+        code, appt_j = req("POST", "/api/appointments", token=tok_j, body={
+            "lead_id": marcus_j["id"],
+            "start": (datetime.now() + timedelta(days=2)).isoformat(), "mode": "Phone call"}, expect=409)
+        check("audit: appointment for a SAMPLE lead blocked (409)", code == 409, str(appt_j))
+        code, off_j = req("POST", "/api/settings/sample-data", token=tok_j,
+                          body={"enabled": False}, expect=200)
+        check("audit: sample opt-out removes the sample leads",
+              off_j.get("sample_data_enabled") is False and off_j.get("sample_leads") == 0, str(off_j))
+        code, leads_j2 = req("GET", "/api/leads", token=tok_j, expect=200)
+        check("audit: account empty again after sample opt-out", leads_j2 == [], str(leads_j2))
+        # Trial truth: a free plan inside the trial window never resurrects.
+        conn = sqlite3.connect(DB)
+        conn.execute("UPDATE users SET plan='free' WHERE email='j@test.example'")
+        conn.commit()
+        conn.close()
+        code, plan_j3 = req("GET", "/api/plan", token=tok_j, expect=200)
+        check("audit: cancelled/expired plan stays free inside the trial window",
+              plan_j3.get("plan") == "free" and plan_j3.get("limits") == {"replies": 5, "outreach": 2, "appointments": 0},
+              str(plan_j3))
+        conn = sqlite3.connect(DB)
+        conn.execute("UPDATE users SET plan='trial', trial_started=? WHERE email='j@test.example'",
+                     ((datetime.now() - timedelta(days=10)).date().isoformat(),))
+        conn.commit()
+        conn.close()
+        code, plan_j4 = req("GET", "/api/plan", token=tok_j, expect=200)
+        check("audit: trial started 10 days ago is free, not trial",
+              plan_j4.get("plan") == "free", str(plan_j4))
+        # Pro: no 3-day expiry, no trial limits, usage remaining is unlimited.
+        code, reg_k = req("POST", "/api/auth/register", body={
+            "email": "k@test.example", "password": "password123", "name": "K Wholesaler"}, expect=200)
+        tok_k = reg_k["token"]
+        code, tact = req("POST", "/api/subscription/test-activate", token=tok_k, expect=200)
+        conn = sqlite3.connect(DB)
+        conn.execute("UPDATE users SET trial_started=? WHERE email='k@test.example'",
+                     ((datetime.now() - timedelta(days=10)).date().isoformat(),))
+        conn.commit()
+        conn.close()
+        code, plan_k = req("GET", "/api/plan", token=tok_k, expect=200)
+        check("audit: Pro does not expire after 3 days",
+              plan_k.get("plan") == "pro" and plan_k.get("limits") is None
+              and plan_k.get("usage_remaining") is None, str(plan_k))
+        for i in range(6):
+            code, _pk = req("POST", "/api/chat", token=tok_k,
+                            body={"text": f"pro check {i}", "conversation": "main"}, expect=200)
+        check("audit: Pro user sends 6 replies with no paywall", code == 200, str(code))
+        # Live AI system prompt uses only the user's real data.
+        from app import ai as ai_mod
+        prompt = ai_mod._system_prompt({"data": {
+            "real_lead_count": 1, "sample_leads_excluded": 6,
+            "hot_leads": [{"name": "Real Seller", "score": 92, "property": "1 Real St",
+                           "city": "Houston", "motivation": "Inherited house"}],
+            "appointments_next_24h": [], "overdue_followups": [], "plan": "trial"}})
+        check("audit: live AI prompt carries the real lead and the sample exclusion",
+              "Real Seller" in prompt and "sample leads excluded: 6" in prompt
+              and "Marcus Bennett" not in prompt, prompt[:300])
+
         # --- free-plan limits: expire user A's trial in the DB, then count
         conn = sqlite3.connect(DB)
         conn.execute("UPDATE users SET trial_started=? WHERE id=?",
@@ -983,7 +1184,7 @@ def main():
         code, hist2 = req("GET", f"/api/chat/{conv_id}", token=tok_a2, expect=200)
         check("history persists after server restart", len(hist2) >= 2, str(len(hist2)))
         code, leads2 = req("GET", "/api/leads", token=tok_a2, expect=200)
-        check("leads persist after restart", len(leads2) == 9, str(len(leads2)))
+        check("leads persist after restart", len(leads2) == 10, str(len(leads2)))
     finally:
         proc.terminate()
         try:

@@ -1,4 +1,4 @@
-"""AI provider interface for Wholesale AI Partners (v2.6.0).
+"""AI provider interface for Wholesale AI Partners (v2.7.0).
 
 Provider-agnostic. The built-in rule-based provider is always the
 fallback. A live provider is used ONLY when it is configured with
@@ -30,7 +30,9 @@ own guardrails in the caller (main.py): a live provider that returns
 an empty reply, or a reply that pastes a key, falls back to the
 built-in agent. A provider error never breaks chat: it falls back
 to the built-in agent and the error is reported in the response as
-live_ai_error, never hidden.
+live_ai_error, never hidden. Since v2.7.0 the caller also passes the
+user's real data (real leads only, never samples) in context["data"],
+and the system prompt tells the model to use only those facts.
 """
 from __future__ import annotations
 
@@ -103,11 +105,32 @@ def _post_json(url: str, payload: dict, headers: dict) -> dict:
 
 
 def _system_prompt(context: dict) -> str:
-    return ("You are the Wholesale AI Partners assistant for a US real "
+    base = ("You are the Wholesale AI Partners assistant for a US real "
             "estate wholesaler. Answer in plain, practical language. "
             "Qualify sellers on budget, authority, need and timeline. "
             "Never invent a lead, a price, a comp, a client or a result. "
             "If you do not know something, say so. Keep replies short.")
+    data = (context or {}).get("data")
+    if not data:
+        return base
+    # The caller's real, user-owned facts. Sample leads are already
+    # excluded by the caller. The model may only use what is listed
+    # here; anything not listed it must say it does not have.
+    lines = ["\n\nThe user's real data right now (use only these facts, never invent others):",
+             f"- Real leads: {data.get('real_lead_count', 0)}"
+             f" (sample leads excluded: {data.get('sample_leads_excluded', 0)})."]
+    for h in data.get("hot_leads") or []:
+        lines.append(f"- Hot lead: {h.get('name')} ({h.get('score')}/100), "
+                     f"{h.get('property')}, {h.get('city')}. {h.get('motivation') or ''}")
+    for a in data.get("appointments_next_24h") or []:
+        lines.append(f"- Appointment in the next 24 hours: {a.get('lead_name')} at {a.get('start')}.")
+    for f in data.get("overdue_followups") or []:
+        lines.append(f"- Overdue follow-up: Day {f.get('day')} for {f.get('lead_name')}.")
+    lines.append(f"- Plan: {data.get('plan')}.")
+    lines.append("If the user asks about a lead, appointment, price, or result "
+                 "that is not listed above, say you do not have that record and "
+                 "ask them to add it. Never name a lead that is not listed above.")
+    return base + "\n".join(lines)
 
 
 class LiveProvider:
