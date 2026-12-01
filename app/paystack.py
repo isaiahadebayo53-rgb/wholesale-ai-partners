@@ -194,13 +194,17 @@ def fetch_subscription(code: str) -> dict:
     """Fetch a subscription from Paystack (GET /subscription/{code}).
     Used to verify a subscription.create webhook before granting Pro."""
     if _test_mode():
-        # Test-only marker: a code ending in -wrongplan fetches a wrong-amount
+        # Test-only markers: a code ending in -wrongplan fetches a wrong-amount
         # subscription, so tests can prove subscription.create does not grant
-        # Pro on a wrong-plan webhook.
+        # Pro on a wrong-plan webhook. A code ending in -wrongcustomer
+        # fetches a subscription owned by a different customer, so tests
+        # can prove it does not grant Pro to the wrong user.
         amt = 1000 if code.endswith("-wrongplan") else AMOUNT_MINOR
+        cust_email = "someone-else@example.com" if code.endswith("-wrongcustomer") else ""
         return {"status": True, "message": "Subscription fetched (TEST TRANSPORT)",
                 "data": {"subscription_code": code, "status": "active",
                          "amount": amt, "currency": CURRENCY,
+                         "customer": {"email": cust_email} if cust_email else {},
                          "plan": {"plan_code": config()["plan_code"]},
                          "email_token": "test-email-token",
                          "next_payment_date": "2026-12-30T00:00:00"}}
