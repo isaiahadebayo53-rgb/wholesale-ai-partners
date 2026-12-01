@@ -1,4 +1,4 @@
-"""End-to-end tests for Wholesale AI Partners v2.7.0 (audit repair).
+"""End-to-end tests for Wholesale AI Partners v2.8.0 (Phase 8).
 
 Runs the real FastAPI server on port 8001 with a fresh SQLite DB and
 exercises it over HTTP with the standard library only.
@@ -105,7 +105,7 @@ def main():
             return 1
 
         code, health = req("GET", "/api/health", expect=200)
-        check("health version 2.7.0, schema 10", health.get("version") == "2.7.0" and health.get("schema_version") == 10, str(health))
+        check("health version 2.8.0, schema 10", health.get("version") == "2.8.0" and health.get("schema_version") == 10, str(health))
         # --- Gmail module unit checks (no network, no real Google call)
         sys.path.insert(0, ROOT)
         from app import gmail as gm
@@ -1141,6 +1141,145 @@ def main():
         check("audit: live AI prompt carries the real lead and the sample exclusion",
               "Real Seller" in prompt and "sample leads excluded: 6" in prompt
               and "Marcus Bennett" not in prompt, prompt[:300])
+
+        # --- v2.8.0 Phase 8: suggestions, single price source, trial truth
+        # The mobile screenshots showed "Upgrade, $29/mo" and
+        # "Qualify Marcus Bennett" / "Explain why Denise Carter is warm".
+        # Neither string exists in this codebase: both come from the
+        # superseded static artifact. These checks prove the production
+        # app never shows them, and that its own suggestions, price,
+        # and trial display are built from the authenticated user's data.
+        code, sug_anon = req("GET", "/api/chat/suggestions", token=None)
+        check("phase8: suggestions require sign-in (401)",
+              code == 401, str(sug_anon))
+        code, pr8 = req("GET", "/api/pricing", token=None, expect=200)
+        from app import paystack as ps8
+        check("phase8: GET /api/pricing is public and returns $27 = 2700 USD",
+              pr8.get("price") == 27 and pr8.get("amount_minor") == 2700
+              and pr8.get("currency") == "USD" and pr8.get("trial_days") == 3, str(pr8))
+        check("phase8: pricing endpoint matches the Paystack module constants",
+              pr8.get("price") == ps8.PRICE_USD
+              and pr8.get("amount_minor") == ps8.AMOUNT_MINOR, str(pr8))
+        # Fresh user M: empty account, generic suggestions only.
+        code, reg_m = req("POST", "/api/auth/register", body={
+            "email": "m@test.example", "password": "password123", "name": "M Wholesaler"}, expect=200)
+        tm = reg_m["token"]
+        code, stat_m = req("GET", "/api/subscription/status", token=tm, expect=200)
+        check("phase8: subscription status price is $27 = 2700, matching /api/pricing",
+              stat_m.get("price") == pr8.get("price")
+              and stat_m.get("amount_minor") == pr8.get("amount_minor"), str(stat_m))
+        code, me_m = req("GET", "/api/auth/me", token=tm, expect=200)
+        check("phase8: /api/auth/me carries the same $27 price",
+              me_m.get("price") == 27, str(me_m.get("price")))
+        code, plan_m0 = req("GET", "/api/plan", token=tm, expect=200)
+        check("phase8: fresh trial shows 3 days left and a real expiry date",
+              plan_m0.get("plan") == "trial" and plan_m0.get("trial_days_left") == 3
+              and plan_m0.get("trial_expires") == (datetime.now().date() + timedelta(days=3)).isoformat()
+              and plan_m0.get("trial_hours_left", 0) > 0
+              and plan_m0.get("trial_hours_left", 999) <= 72, str(plan_m0))
+        code, sug_m0 = req("GET", "/api/chat/suggestions", token=tm, expect=200)
+        texts_m0 = [s["text"] for s in sug_m0.get("suggestions", [])]
+        check("phase8: empty account suggestions are generic, never a seeded lead name",
+              "Add your first lead" in texts_m0
+              and "How does lead qualification work?" in texts_m0
+              and not any(n in " ".join(texts_m0) for n in
+                          ("Marcus Bennett", "Denise Carter", "James Okafor",
+                           "Sarah Mitchell", "Robert Nguyen", "Linda Brooks")), str(texts_m0))
+        code, add_m = req("POST", "/api/chat", token=tm,
+                          body={"text": "Add your first lead", "conversation": "main",
+                                "request_id": "phase8-m-add-1"}, expect=200)
+        check("phase8: 'Add your first lead' explains how to add one",
+              "open Leads in the sidebar" in add_m.get("reply", ""), add_m.get("reply", "")[:150])
+        # M adds two real leads: one Hot (automatic 92), one Warm (manual 65).
+        code, ada = req("POST", "/api/leads", token=tm, body={
+            "name": "Ada Seller", "property": "12 Real St", "city": "Houston",
+            "motivation": "Inherited house, wants to sell fast", "timeline": "This week",
+            "condition": "Needs repairs", "price": "Below market, flexible",
+            "asking_price": 129000, "estimated_value": 130000,
+            "decision_maker": "Yes", "phone": "+1 713 555 0001", "channel": "WhatsApp"}, expect=200)
+        code, _qa = req("POST", f"/api/leads/{ada['id']}/qualify", token=tm, expect=200)
+        code, ben = req("POST", "/api/leads", token=tm, body={
+            "name": "Ben Warm", "property": "8 Mild Ave", "city": "Dallas",
+            "motivation": "Thinking about selling", "timeline": "3 months",
+            "condition": "Good condition", "price": "Open to offers",
+            "asking_price": 150000, "estimated_value": 180000,
+            "decision_maker": "Yes", "phone": "+1 713 555 0002", "channel": "WhatsApp"}, expect=200)
+        code, _mb = req("POST", f"/api/leads/{ben['id']}/score", token=tm,
+                        body={"score": 65, "reason": "Phase 8 warm lead"}, expect=200)
+        code, sug_m1 = req("GET", "/api/chat/suggestions", token=tm, expect=200)
+        texts_m1 = [s["text"] for s in sug_m1.get("suggestions", [])]
+        check("phase8: suggestions name the user's own leads, never anyone else's",
+              "Qualify Ada Seller" in texts_m1
+              and "Explain why Ben Warm is warm" in texts_m1
+              and not any(n in " ".join(texts_m1) for n in
+                          ("Marcus Bennett", "Denise Carter")), str(texts_m1))
+        code, chat_mq = req("POST", "/api/chat", token=tm,
+                            body={"text": "Qualify Ada Seller", "conversation": "main",
+                                  "request_id": "phase8-m-qual-1"}, expect=200)
+        check("phase8: 'Qualify Ada Seller' qualifies Ada, by name",
+              "Ada Seller" in chat_mq.get("reply", "") and "92/100" in chat_mq.get("reply", ""),
+              chat_mq.get("reply", "")[:200])
+        code, chat_mw = req("POST", "/api/chat", token=tm,
+                            body={"text": "Explain why Ben Warm is warm", "conversation": "main",
+                                  "request_id": "phase8-m-why-1"}, expect=200)
+        check("phase8: 'Explain why Ben Warm is warm' explains Ben's real score",
+              "Ben Warm" in chat_mw.get("reply", "") and "Warm" in chat_mw.get("reply", "")
+              and "65/100" in chat_mw.get("reply", ""), chat_mw.get("reply", "")[:200])
+        # Fresh user N: sample data on. Suggestions label SAMPLE, chat refuses it.
+        code, reg_n = req("POST", "/api/auth/register", body={
+            "email": "n@test.example", "password": "password123", "name": "N Wholesaler"}, expect=200)
+        tn = reg_n["token"]
+        code, _sn = req("POST", "/api/settings/sample-data", token=tn,
+                        body={"enabled": True}, expect=200)
+        code, sug_n = req("GET", "/api/chat/suggestions", token=tn, expect=200)
+        texts_n = [s["text"] for s in sug_n.get("suggestions", [])]
+        sample_sugs = [s for s in sug_n.get("suggestions", []) if s.get("sample")]
+        check("phase8: sample suggestions are labelled (SAMPLE) and flagged",
+              any("Marcus Bennett (SAMPLE)" in t for t in texts_n)
+              and all("(SAMPLE)" in s["text"] for s in sample_sugs)
+              and "Ada Seller" not in " ".join(texts_n), str(texts_n))
+        code, chat_ns = req("POST", "/api/chat", token=tn,
+                            body={"text": "Qualify Marcus Bennett", "conversation": "main",
+                                  "request_id": "phase8-n-samp-1"}, expect=200)
+        check("phase8: qualifying a SAMPLE lead by name is refused honestly",
+              "SAMPLE" in chat_ns.get("reply", "") and "not a real seller" in chat_ns.get("reply", ""),
+              chat_ns.get("reply", "")[:200])
+        code, sug_m2 = req("GET", "/api/chat/suggestions", token=tm, expect=200)
+        check("phase8: M's suggestions never show N's sample leads",
+              "Marcus Bennett" not in " ".join(s["text"] for s in sug_m2.get("suggestions", [])),
+              str(sug_m2))
+        # Trial truth for M: backdating the trial expires it; Pro K is untouched.
+        conn = sqlite3.connect(DB)
+        conn.execute("UPDATE users SET trial_started=? WHERE email='m@test.example'",
+                     ((datetime.now() - timedelta(days=10)).date().isoformat(),))
+        conn.commit()
+        conn.close()
+        code, plan_m1 = req("GET", "/api/plan", token=tm, expect=200)
+        check("phase8: expired trial is free, with the real (past) expiry date shown",
+              plan_m1.get("plan") == "free"
+              and plan_m1.get("trial_expires") == (datetime.now().date() - timedelta(days=7)).isoformat(),
+              str(plan_m1))
+        code, plan_k8 = req("GET", "/api/plan", token=reg_k["token"], expect=200)
+        check("phase8: paid Pro shows no trial restrictions and no trial countdown",
+              plan_k8.get("plan") == "pro" and plan_k8.get("limits") is None
+              and plan_k8.get("usage_remaining") is None, str(plan_k8))
+        # Frontend static checks: no hardcoded price or seeded names, mobile fixes present.
+        html = open(os.path.join(ROOT, "app", "static", "index.html")).read()
+        check("phase8: frontend has no hardcoded $29 or $27/month price string",
+              '"$29"' not in html and "$29" not in html
+              and '"$27/month"' not in html and "'$27/month'" not in html
+              and "Upgrade to Pro, $27" not in html, "price literal found")
+        check("phase8: frontend has no seeded lead names",
+              "Marcus Bennett" not in html and "Denise Carter" not in html, "seeded name found")
+        check("phase8: frontend reads price and suggestions from the server",
+              "/api/pricing" in html and "/api/chat/suggestions" in html, "endpoint missing")
+        check("phase8: header pill shows the real trial time left",
+              "Trial ·" in html, "pill text missing")
+        check("phase8: mobile layout uses dynamic viewport height and collapsible chips",
+              "100dvh" in html and "interactive-widget=resizes-content" in html
+              and "Show more suggestions" in html and "chips.collapsed" in html, "mobile CSS/JS missing")
+        check("phase8: mobile tables scroll instead of overflowing",
+              "overflow-x:auto" in html, "table overflow rule missing")
 
         # --- free-plan limits: expire user A's trial in the DB, then count
         conn = sqlite3.connect(DB)

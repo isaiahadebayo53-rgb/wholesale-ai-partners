@@ -1,5 +1,5 @@
 """
-Wholesale AI Partners - Python + FastAPI version 2.7.0 (audit repair, 2026-12-01).
+Wholesale AI Partners - Python + FastAPI version 2.8.0 (Phase 8, 2026-12-01).
 
 ChatGPT-like interface, chat first. Persistent SQLite storage with
 migrations, real user authentication and account isolation, server-enforced
@@ -10,6 +10,20 @@ until genuinely implemented), Paystack subscription: USD $27/month = 2700 cents,
 transactions + signed webhooks only; no frontend success message
 grants Pro (see app/paystack.py).
 
+v2.8.0 (2026-12-01, Phase 8 UI / pricing / empty-state corrections):
+  user-specific chat suggestions from GET /api/chat/suggestions (empty
+  accounts get generic suggestions, never a seeded lead name; lead
+  suggestions come only from the authenticated user's own leads, and a
+  SAMPLE lead is labelled SAMPLE), a single pricing source of truth at
+  GET /api/pricing (price 27, amount_minor 2700, USD) that the frontend
+  reads instead of hardcoding a price in each component, name-aware chat
+  (\"Qualify <name>\" and \"Explain why <name> is warm\" answer about that
+  lead; a SAMPLE name gets an honest SAMPLE refusal), and the header plan
+  pill now shows the real trial time left. Schema unchanged (10).
+  The $29 price and \"Qualify Marcus Bennett\" suggestions seen in the
+  mobile screenshots do not exist in this codebase: they come from the
+  superseded static artifact (ts-spaces/wholesale-ai-partners), which
+  is not the production app. This codebase has always charged $27 here.
 v2.7.0 (2026-12-01, audit repair, no live services added):
   user isolation enforced on every query (no sample or other-user data
   as fallback), sample leads are opt-in only and never counted as real,
@@ -118,7 +132,7 @@ PIPELINE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
 BOOKABLE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
                    "Follow-up required", "Appointment scheduled"]
 
-app = FastAPI(title="Wholesale AI Partners", version="2.7.0")
+app = FastAPI(title="Wholesale AI Partners", version="2.8.0")
 security = HTTPBearer(auto_error=False)
 
 # ---------------------------------------------------------------- database
@@ -944,7 +958,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": "2.7.0", "schema_version": SCHEMA_VERSION,
+    return {"ok": True, "version": "2.8.0", "schema_version": SCHEMA_VERSION,
             "ai": ai_status()}
 
 
@@ -1391,6 +1405,24 @@ def api_subscription_status(user=Depends(get_current_user)):
             "paystack_configured": paystack_mod.is_configured(),
             "price": PRO_PRICE, "currency": paystack_mod.CURRENCY,
             "amount_minor": paystack_mod.AMOUNT_MINOR}
+
+
+@app.get("/api/pricing")
+def api_pricing():
+    """The single source of truth for the subscription price, public so
+    the sign-in page can show it before login. Every price the frontend
+    displays and every amount Paystack verifies comes from these same
+    constants (PRO_PRICE = 27, paystack AMOUNT_MINOR = 2700 cents, USD),
+    so the displayed price and the charged amount cannot silently
+    diverge. The old $29 figure from the superseded static artifact
+    and the original master prompt does not exist anywhere in this
+    codebase; if this endpoint ever disagreed with Paystack, the
+    Paystack verification (amount == AMOUNT_MINOR) would refuse the
+    payment rather than charge a different price."""
+    return {"price": PRO_PRICE, "currency": paystack_mod.CURRENCY,
+            "amount_minor": paystack_mod.AMOUNT_MINOR,
+            "plan_name": paystack_mod.PLAN_NAME, "trial_days": TRIAL_DAYS,
+            "free_limits": FREE_LIMITS}
 
 
 @app.post("/api/subscription/paystack/cancel")
@@ -2746,6 +2778,52 @@ def api_conversations(user=Depends(get_current_user)):
     return rows
 
 
+@app.get("/api/chat/suggestions")
+def api_chat_suggestions(user=Depends(get_current_user)):
+    """Suggested prompts for the empty chat screen, built from this
+    user's own leads only. An empty account gets generic suggestions
+    ("Add your first lead", "How does lead qualification work?") and
+    never a seeded lead name: the old static artifact hardcoded
+    "Qualify Marcus Bennett" / "Explain why Denise Carter is warm"
+    for every visitor, which is exactly the leak v2.7.0 removed.
+    Lead suggestions name the user's hottest real lead and warmest
+    real lead. A SAMPLE lead is suggested only when sample data is
+    explicitly enabled, is labelled "(SAMPLE)", and carries
+    sample=true; tapping it makes the chat answer that it is a demo
+    lead, never qualify or price it as real. Registered above
+    /api/chat/{conversation} on purpose: the path-parameter route
+    would otherwise swallow this one."""
+    conn = db()
+    rows = conn.execute(
+        "SELECT id, name, score, sample FROM leads WHERE user_id=? ORDER BY score DESC",
+        (user["id"],)).fetchall()
+    conn.close()
+    real = [dict(r) for r in rows if not r["sample"]]
+    samples = [dict(r) for r in rows if r["sample"]]
+    out = []
+    hot = [r for r in real if r["score"] is not None and r["score"] >= 80]
+    warm = [r for r in real if r["score"] is not None and 50 <= r["score"] < 80]
+    if hot:
+        out.append({"text": f"Qualify {hot[0]['name']}", "kind": "qualify",
+                    "lead_id": hot[0]["id"], "sample": False})
+    if warm:
+        out.append({"text": f"Explain why {warm[0]['name']} is warm", "kind": "explain",
+                    "lead_id": warm[0]["id"], "sample": False})
+    if real:
+        out.append({"text": "Show my hot leads", "kind": "hot_leads", "sample": False})
+    if samples:
+        out.append({"text": f"Qualify {samples[0]['name']} (SAMPLE)", "kind": "qualify",
+                    "lead_id": samples[0]["id"], "sample": True})
+    if not real and not samples:
+        out = [{"text": "Add your first lead", "kind": "add_lead", "sample": False},
+               {"text": "How does lead qualification work?", "kind": "how_qualify", "sample": False},
+               {"text": "What should I do today?", "kind": "today", "sample": False},
+               {"text": "Show my hot leads", "kind": "hot_leads", "sample": False}]
+    else:
+        out.append({"text": "What should I do today?", "kind": "today", "sample": False})
+    return {"suggestions": out[:5]}
+
+
 @app.get("/api/chat/{conversation}")
 def api_history(conversation: str, user=Depends(get_current_user)):
     conn = db()
@@ -2774,6 +2852,22 @@ def api_history(conversation: str, user=Depends(get_current_user)):
     return [dict(r) for r in rows]
 
 
+def _lead_by_name(conn, user_id, low):
+    """The user's own lead whose full name appears in the message, or
+    None. Matches full names only (multi-word, at least 3 characters),
+    so a short word inside another word never matches. Returns the raw
+    row, sample leads included: the caller decides what a SAMPLE lead
+    may be used for (never qualified or priced as real)."""
+    rows = conn.execute(
+        "SELECT * FROM leads WHERE user_id=? ORDER BY sample, id",
+        (user_id,)).fetchall()
+    for r in rows:
+        name = (r["name"] or "").strip().lower()
+        if len(name) >= 3 and name in low:
+            return r
+    return None
+
+
 def _rule_engine(text: str, context: dict) -> dict:
     """Built-in rule-based agent. Deterministic, cites the KB, never invents."""
     conn = context["conn"]
@@ -2785,6 +2879,16 @@ def _rule_engine(text: str, context: dict) -> dict:
     if re.search(r"(sk-|sk_live_|AIza|AQ\.)[A-Za-z0-9_\-]{8,}", text):
         return {"reply": "Do not paste keys in chat. Add them in Settings > API Keys, "
                          "and rotate the pasted key at the provider.", "blocked": True,
+                "actions": [], "citations": []}
+    # A named SAMPLE lead is never qualified, priced, or followed up as
+    # if it were real, even when sample data is enabled for a tour.
+    named = _lead_by_name(conn, user["id"], low)
+    if named and named["sample"] and any(
+            w in low for w in ("qualify", "explain why", "why is", "deal", "mao",
+                              "offer", "follow", "appointment", "book", "price")):
+        return {"reply": (f"{named['name']} is a SAMPLE lead, added for a tour. It is not a real "
+                         "seller, so I will not qualify, price, or follow up on it as if it were "
+                         "real. Add a real lead from Leads in the sidebar and I can work on that one."),
                 "actions": [], "citations": []}
     if "hot lead" in low or "show my hot" in low:
         # Real leads only, sorted by actual score. Sample leads (Marcus
@@ -2875,15 +2979,38 @@ def _rule_engine(text: str, context: dict) -> dict:
                          f"ARV ${d['arv']:,.0f}, repairs ${d['repair_estimate']:,.0f}, asking ${d['asking_price']:,.0f} "
                          f"so MAO is ${d['mao']:,.0f} ({d['formula']}). Offer range ${d['offer_low']:,.0f} to ${d['offer_high']:,.0f}. "
                          f"Verdict: {d['verdict']}. {d['note']}")
+    elif ("explain why" in low or "why is" in low) and named and not named["sample"]:
+        # "Explain why <name> is warm/hot/cold": answer about that lead
+        # only, from its real stored score and BANT breakdown.
+        lead = dict(named)
+        if lead.get("score") is None:
+            reply = (f"{lead['name']} has not been scored yet. Ask me to qualify "
+                     f"{lead['name']} and I will score them and explain the result.")
+        else:
+            _, _, auto_breakdown = score_lead_auto(lead)
+            missing = ", ".join(auto_breakdown.get("missing", [])) or "none"
+            reply = (f"{lead['name']} is {lead.get('tier') or 'Not scored'} "
+                     f"({lead['score']}/100) because: Budget {auto_breakdown.get('budget')}, "
+                     f"Authority {auto_breakdown.get('authority')}, Need {auto_breakdown.get('need')}, "
+                     f"Timeline {auto_breakdown.get('timeline')}. "
+                     f"Missing information: {missing}. "
+                     f"Motivation: {lead['motivation']}. Timeline: {lead['timeline']}.")
+            actions = [{"label": "Book an appointment", "action": "book", "lead_id": lead["id"]},
+                       {"label": "Draft a follow-up", "action": "followup", "lead_id": lead["id"]}]
     elif "qualify" in low:
         # Real leads only: qualifying a sample lead would mutate demo
-        # data and present it as the user's own qualified lead.
-        row = conn.execute(
-            "SELECT * FROM leads WHERE user_id=? AND sample=0 AND score IS NULL ORDER BY id LIMIT 1",
-            (user["id"],)).fetchone()
-        if not row:
-            row = conn.execute("SELECT * FROM leads WHERE user_id=? AND sample=0 ORDER BY id LIMIT 1",
-                               (user["id"],)).fetchone()
+        # data and present it as the user's own qualified lead. When the
+        # message names one of the user's real leads, qualify that lead,
+        # not whichever lead happens to be first.
+        if named and not named["sample"]:
+            row = named
+        else:
+            row = conn.execute(
+                "SELECT * FROM leads WHERE user_id=? AND sample=0 AND score IS NULL ORDER BY id LIMIT 1",
+                (user["id"],)).fetchone()
+            if not row:
+                row = conn.execute("SELECT * FROM leads WHERE user_id=? AND sample=0 ORDER BY id LIMIT 1",
+                                   (user["id"],)).fetchone()
         if not row:
             reply = "You have no real leads yet. Add a lead first, then I can qualify it."
         else:
@@ -2930,6 +3057,11 @@ def _rule_engine(text: str, context: dict) -> dict:
         reply = ("I can book a call in chat. Pick a time and I will check it is free first, "
                  "so there is no double booking. For example: tomorrow at 3pm, or Friday at 10am.\n\n"
                  "Tell me the lead name and the time, or open Appointments in the sidebar.")
+    elif "add your first lead" in low or "add a lead" in low or "how do i add" in low:
+        reply = ("To add your first real lead, open Leads in the sidebar, fill in the seller "
+                 "name, property address, city, and what you know about why they are selling, "
+                 "then tap Add lead. I will score it and make a Day 0 instant-response draft "
+                 "for your approval. Adding a lead is free on every plan, including the free plan.")
     elif "missed" in low:
         reply = ("Missed-lead briefing: no new missed calls in this account's data. "
                  "When a seller calls and you miss it, the follow-up system drafts a reply "

@@ -1,4 +1,4 @@
-# Wholesale AI Partners — Python version (v2.7.0, audit repair, 2026-12-01)
+# Wholesale AI Partners — Python version (v2.8.0, Phase 8, 2026-12-01)
 
 A working Python + FastAPI build of Wholesale AI Partners, from the master
 prompt at `~/workspace/client-acquisition/wholesale-ai-partners-master-prompt.md`
@@ -98,6 +98,49 @@ All five known defects from the feature inventory, tested in `test_api.py`
 Schema v3 migrates a v2 database in place (adds `cancel_reason` /
 `cancelled_at` to appointments, keeps all rows). Verified on a genuine
 v2 database.
+## What v2.8.0 fixed (2026-12-01, Phase 8 UI / pricing / empty-state corrections)
+
+Mobile screenshots showed "Upgrade, $29/mo" and suggested prompts
+"Qualify Marcus Bennett" / "Explain why Denise Carter is warm".
+Verified against the actual code: neither string exists in this
+codebase. Both come from the superseded static artifact
+(`ts-spaces/wholesale-ai-partners`), which hardcodes them and still
+shows the old $29 price. This codebase has always charged $27. The
+Phase 8 changes make the production app prove that, and fix the real
+gaps the screenshots exposed:
+
+- **User-specific suggestions.** New `GET /api/chat/suggestions`
+  builds prompts from the authenticated user's own leads only. An
+  empty account gets generic suggestions ("Add your first lead",
+  "How does lead qualification work?") and never a seeded lead name.
+  Lead suggestions name the user's hottest real lead and warmest real
+  lead; a SAMPLE lead is suggested only when sample data is explicitly
+  enabled, is labelled "(SAMPLE)", and tapping it makes the chat
+  answer that it is a demo lead, never qualify or price it as real.
+  The chat engine is now name-aware: "Qualify <name>" qualifies that
+  lead, and "Explain why <name> is warm" explains that lead's real
+  BANT score.
+- **One price source of truth.** New public `GET /api/pricing`
+  returns price 27, amount_minor 2700, currency USD, from the same
+  constants Paystack verifies against. The frontend reads it once and
+  every price display (sidebar, header pill, sign-in page, Settings,
+  Upgrade page) is built from it; no component hardcodes its own
+  price string.
+- **Accurate trial display.** The header plan pill now shows the real
+  remaining trial time ("Trial · 2 days left") from the
+  server-verified trial dates; Settings shows start date, expiry date,
+  and hours left; an expired trial shows the real past expiry date;
+  a paid Pro subscriber sees no trial countdown or trial restrictions.
+- **Mobile chat layout.** The viewport uses dynamic height (`100dvh`)
+  with `interactive-widget=resizes-content`, so the Android keyboard
+  no longer hides the composer; long suggestion lists collapse behind
+  a "Show more suggestions" toggle; tables scroll horizontally
+  instead of overflowing; the sidebar overlay closes when a
+  destination is picked. There is no fixed bottom navigation bar in
+  this app (the one in the screenshots belongs to the old static
+  artifact); the composer stays in normal flow above the footer.
+
+Schema unchanged (10). Price unchanged: $27/month.
 ## What v2.7.0 fixed (2026-12-01, audit repair, no live services added)
 
 The user asked why Marcus Bennett kept showing up when typing fast, and
