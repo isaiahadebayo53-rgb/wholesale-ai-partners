@@ -1,13 +1,14 @@
 """
-Wholesale AI Partners - Python + FastAPI version 2.2 (production foundation, Phase 3 Gmail).
+Wholesale AI Partners - Python + FastAPI version 2.3.1 (production foundation, Phase 4 Paystack).
 
 ChatGPT-like interface, chat first. Persistent SQLite storage with
 migrations, real user authentication and account isolation, server-enforced
 subscription limits, BANT scoring in backend code, Day 3/7/14 follow-up
 scheduler, appointment booking with overlap check, pipeline, knowledge
 base with citations, 24-connector framework (all honestly Not connected
-until genuinely implemented), demo checkout only (Paystack is the intended
-live provider, not connected).
+until genuinely implemented), Paystack subscription: USD $27/month = 2700 cents, verified
+transactions + signed webhooks only; no frontend success message
+grants Pro (see app/paystack.py).
 
 AI: built-in rule-based agent only, labelled "Built-in agent". No live AI
 service is connected, no external AI API is called, and there is no
@@ -45,6 +46,7 @@ from pydantic import BaseModel, Field
 from app.ai import BuiltinProvider, ai_status
 from app import integrations as integ
 from app import gmail as gmail_mod
+from app import paystack as paystack_mod
 from app import retrieval
 from app import scheduler as sched
 
@@ -55,8 +57,8 @@ STATIC_DIR = BASE / "static"
 
 TRIAL_DAYS = 3
 FREE_LIMITS = {"replies": 5, "outreach": 2, "appointments": 0}
-PRO_PRICE = 29
-SCHEMA_VERSION = 4
+PRO_PRICE = 27
+SCHEMA_VERSION = 6
 SESSION_DAYS = 30
 APPOINTMENT_MINUTES = 30
 # The 11 pipeline stages, preserved exactly. Stage changes are validated
@@ -69,7 +71,7 @@ PIPELINE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
 BOOKABLE_STAGES = ["New", "Contacted", "Qualified", "Hot", "Warm", "Cold",
                    "Follow-up required", "Appointment scheduled"]
 
-app = FastAPI(title="Wholesale AI Partners", version="2.2.0")
+app = FastAPI(title="Wholesale AI Partners", version="2.3.1")
 security = HTTPBearer(auto_error=False)
 
 # ---------------------------------------------------------------- database
@@ -241,6 +243,30 @@ def init_db():
         _add_column(conn, "integrations", "scopes TEXT")
         c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         conn.commit()
+    if version < 5:
+        # v5: Paystack subscriptions + payments. Existing users, leads and
+        # data are untouched; new tables start empty.
+        conn.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id),
+            paystack_subscription_code TEXT, plan_code TEXT, status TEXT,
+            amount_minor INTEGER, currency TEXT, email_token TEXT,
+            current_period_start TEXT, current_period_end TEXT,
+            created TEXT, updated TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id),
+            reference TEXT UNIQUE NOT NULL, amount_minor INTEGER, currency TEXT,
+            status TEXT, paystack_transaction_id TEXT, authorization_code TEXT,
+            subscription_code TEXT, event TEXT, created TEXT, updated TEXT)""")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
+    if version < 6:
+        # v6: store Paystack's email_token per subscription. It is the token
+        # the /subscription/disable endpoint requires; the card authorization
+        # code does NOT work for disable. Existing rows keep working; cancel
+        # fetches the token from Paystack when it was never stored.
+        _add_column(conn, "subscriptions", "email_token TEXT")
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        conn.commit()
     conn.close()
 
 
@@ -266,6 +292,24 @@ def get_current_user(creds: HTTPAuthorizationCredentials = Depends(security)):
         "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id "
         "WHERE s.token=? AND s.expires > ?", (creds.credentials, datetime.now().isoformat())
     ).fetchone()
+    if row and row["plan"] == "pro":
+        # Safety net: a paid period that has ended must not keep Pro forever.
+        # Paystack also sends subscription.disable on expiry, but if that
+        # webhook was missed, the next authenticated request downgrades.
+        sub = conn.execute(
+            "SELECT * FROM subscriptions WHERE user_id=? AND status IN ('active','non_renewing')"
+            " ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+        if sub and sub["current_period_end"]:
+            try:
+                end = datetime.fromisoformat(sub["current_period_end"])
+                if end < datetime.now():
+                    conn.execute("UPDATE users SET plan='free' WHERE id=?", (row["id"],))
+                    conn.execute("UPDATE subscriptions SET status='expired', updated=? WHERE id=?",
+                                 (datetime.now().isoformat(), sub["id"]))
+                    conn.commit()
+                    row = conn.execute("SELECT u.* FROM users u WHERE u.id=?", (row["id"],)).fetchone()
+            except ValueError:
+                pass
     conn.close()
     if not row:
         raise HTTPException(401, "Session expired or invalid. Log in again.")
@@ -498,7 +542,7 @@ def paywall_message(user, kind):
     u = today_usage(user["id"])
     reset = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d 00:00")
     return (f"You have used {u[kind]} of {FREE_LIMITS[kind]} free {kind} today. "
-            f"Limits reset at {reset}. Upgrade to $29/month Pro for unlimited. "
+            f"Limits reset at {reset}. Upgrade to $27/month Pro for unlimited. "
             f"Your leads and appointments are safe, nothing is deleted.")
 
 
@@ -667,7 +711,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": "2.2.0", "schema_version": SCHEMA_VERSION,
+    return {"ok": True, "version": "2.3.1", "schema_version": SCHEMA_VERSION,
             "ai": ai_status()}
 
 
@@ -742,8 +786,9 @@ def api_upgrade(user=Depends(get_current_user)):
     Real billing needs Paystack set up (see /api/integrations/paystack/setup-info)."""
     return {"ok": False, "demo": True, "plan": plan_state(user)["plan"],
             "note": "Demo checkout only. No real money was taken and your plan did not change. "
-                    "To take real $29/month payments, set up Paystack (intended provider) "
-                    "and connect it; see Integrations > Paystack for the exact setup."}
+                    "To subscribe for real, use POST /api/subscription/paystack/initialize "
+                    "($27/month, USD, Paystack checkout) or the Upgrade page; see "
+                    "GET /api/integrations/paystack/setup-info for the exact setup."}
 
 
 @app.post("/api/subscription/test-activate")
@@ -757,6 +802,375 @@ def api_test_activate(user=Depends(get_current_user)):
     conn.commit()
     conn.close()
     return {"ok": True, "plan": "pro", "note": "Test activation only."}
+
+# ---------------------------------------------------------------- Paystack subscription
+# USD $27/month = 2700 cents, currency "USD". NOT NGN 27,000, NOT NGN
+# 2,700,000. The server decides the amount and currency; the frontend
+# never sends a price. Pro is granted ONLY after a verified Paystack
+# transaction (callback re-verifies with the API) or a signed webhook
+# (charge.success, also re-verified). A frontend success message, a
+# demo checkout, or an unverified callback never grants Pro.
+def _paystack_base_url(request: Request) -> str:
+    return paystack_mod.config()["public_url"] or str(request.base_url).rstrip("/")
+
+
+def _record_payment(conn, user_id, reference, amount_minor, currency, status,
+                    paystack_transaction_id=None, authorization_code=None,
+                    subscription_code=None, event=None):
+    """Idempotent payment record: reference is UNIQUE, so a duplicate
+    webhook delivery or a repeated callback never creates a second row."""
+    now = datetime.now().isoformat()
+    conn.execute(
+        "INSERT OR IGNORE INTO payments (user_id, reference, amount_minor, currency, status,"
+        " paystack_transaction_id, authorization_code, subscription_code, event, created, updated)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (user_id, reference, amount_minor, currency, status,
+         str(paystack_transaction_id) if paystack_transaction_id is not None else None,
+         authorization_code, subscription_code, event, now, now))
+    row = conn.execute("SELECT * FROM payments WHERE reference=?", (reference,)).fetchone()
+    if row and row["status"] != status and status in ("success", "failed"):
+        conn.execute("UPDATE payments SET status=?, updated=? WHERE reference=?", (status, now, reference))
+    conn.commit()
+    return conn.execute("SELECT * FROM payments WHERE reference=?", (reference,)).fetchone()
+
+
+def _activate_pro(conn, user_id, subscription_code=None, period_end=None, plan_code=None,
+                  email_token=None):
+    now = datetime.now().isoformat()
+    conn.execute("UPDATE users SET plan='pro' WHERE id=?", (user_id,))
+    if subscription_code:
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE paystack_subscription_code=?", (subscription_code,)).fetchone()
+        if row:
+            conn.execute("UPDATE subscriptions SET status='active', current_period_end=?,"
+                         " email_token=COALESCE(?, email_token), updated=? WHERE id=?",
+                         (period_end, email_token, now, row["id"]))
+        else:
+            conn.execute(
+                "INSERT INTO subscriptions (user_id, paystack_subscription_code, plan_code, status,"
+                " amount_minor, currency, email_token, current_period_end, created, updated)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (user_id, subscription_code, plan_code or paystack_mod.config()["plan_code"],
+                 "active", paystack_mod.AMOUNT_MINOR, paystack_mod.CURRENCY, email_token,
+                 period_end, now, now))
+    conn.commit()
+
+
+def _active_subscription(conn, user_id):
+    row = conn.execute(
+        "SELECT * FROM subscriptions WHERE user_id=? AND status IN ('active','non_renewing')"
+        " ORDER BY id DESC LIMIT 1", (user_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _subscription_response(conn, user_id):
+    sub = _active_subscription(conn, user_id)
+    if not sub:
+        return None
+    return {"status": sub["status"], "amount_minor": sub["amount_minor"],
+            "currency": sub["currency"], "current_period_end": sub["current_period_end"],
+            "paystack_subscription_code": sub["paystack_subscription_code"]}
+
+
+def _paystack_501():
+    return JSONResponse({
+        "ok": False, "configured": False,
+        "message": "Paystack is not configured on this server.",
+        "setup_needed": paystack_mod.setup_steps(),
+        "setup_info": "/api/integrations/paystack/setup-info",
+        "error": paystack_mod.config_error() or "Paystack is not configured."},
+        status_code=501)
+
+
+class PaystackInitIn(BaseModel):
+    # Test-only, honoured only in test-transport mode (see app/paystack.py).
+    # Lets the test suite create a reference the canned verify answers
+    # with a wrong amount / currency for. Never changes the price.
+    test_reference_marker: str | None = None
+
+
+@app.post("/api/subscription/paystack/initialize")
+def api_paystack_initialize(request: Request, body: PaystackInitIn | None = None,
+                            user=Depends(get_current_user)):
+    """Start a Paystack checkout. Returns the authorization URL only.
+    Never grants Pro; Pro is granted only after verification (callback /
+    webhook)."""
+    if not paystack_mod.is_configured():
+        return _paystack_501()
+    reference = f"wap-{user['id']}-{secrets.token_hex(8)}"
+    if paystack_mod._test_mode() and body and body.test_reference_marker in ("wrongamount", "wrongcurrency"):
+        reference += "-" + body.test_reference_marker
+    base = _paystack_base_url(request)
+    try:
+        out = paystack_mod.initialize_transaction(
+            user["email"], reference, base + "/api/subscription/paystack/callback")
+    except Exception as e:
+        raise HTTPException(502, f"Paystack initialize failed: {e}")
+    data = out.get("data") or {}
+    if not out.get("status") or not data.get("authorization_url"):
+        raise HTTPException(502, f"Paystack initialize failed: {out.get('message') or out}")
+    conn = db()
+    _record_payment(conn, user["id"], reference, paystack_mod.AMOUNT_MINOR,
+                    paystack_mod.CURRENCY, "pending", event="initialize")
+    conn.close()
+    return {"ok": True, "authorization_url": data["authorization_url"],
+            "reference": reference, "amount_minor": paystack_mod.AMOUNT_MINOR,
+            "currency": paystack_mod.CURRENCY, "price": PRO_PRICE,
+            "note": "Pay on Paystack's checkout page. Pro is granted only after "
+                    "Paystack confirms the payment."}
+
+
+@app.get("/api/subscription/paystack/callback")
+def api_paystack_callback(request: Request, reference: str, user=Depends(get_current_user)):
+    """Paystack redirect after checkout. Verifies with Paystack's API and
+    only then activates Pro. Amount, currency and customer email are all
+    checked; any mismatch returns 402 and the plan does not change."""
+    if not paystack_mod.is_configured():
+        return _paystack_501()
+    conn = db()
+    row = conn.execute("SELECT * FROM payments WHERE reference=?", (reference,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(404, "Unknown payment reference. Start from the Upgrade page.")
+    if row["user_id"] != user["id"]:
+        conn.close()
+        raise HTTPException(403, "This payment belongs to a different account.")
+    try:
+        out = paystack_mod.verify_transaction(reference)
+    except Exception as e:
+        conn.close()
+        raise HTTPException(502, f"Paystack verification failed: {e}")
+    data = out.get("data") or {}
+    cust_email = (data.get("customer") or {}).get("email") or ""
+    ok = (out.get("status") is True and data.get("status") == "success"
+          and data.get("amount") == paystack_mod.AMOUNT_MINOR
+          and data.get("currency") == paystack_mod.CURRENCY
+          and cust_email.lower() == user["email"].lower())
+    if not ok:
+        _record_payment(conn, user["id"], reference, data.get("amount") or paystack_mod.AMOUNT_MINOR,
+                        data.get("currency") or paystack_mod.CURRENCY, "failed",
+                        paystack_transaction_id=data.get("id"),
+                        event="callback_verification_failed")
+        conn.close()
+        raise HTTPException(402, "Paystack did not confirm a successful USD $27 payment "
+                                 "for this account. Your plan did not change.")
+    sub = data.get("subscription") or {}
+    _record_payment(conn, user["id"], reference, data["amount"], data["currency"], "success",
+                    paystack_transaction_id=data.get("id"),
+                    authorization_code=(data.get("authorization") or {}).get("authorization_code"),
+                    subscription_code=sub.get("subscription_code"), event="charge.success")
+    _activate_pro(conn, user["id"], subscription_code=sub.get("subscription_code"),
+                  period_end=sub.get("next_payment_date"),
+                  plan_code=sub.get("plan_code"),
+                  email_token=sub.get("email_token"))
+    sub_resp = _subscription_response(conn, user["id"])
+    conn.close()
+    return {"ok": True, "plan": "pro", "reference": reference,
+            "subscription": sub_resp,
+            "note": "Payment verified with Paystack. Pro is active."}
+
+
+@app.post("/api/subscription/paystack/webhook")
+async def api_paystack_webhook(request: Request):
+    """Paystack webhook. Signature is verified FIRST (401 if invalid or if
+    no webhook secret is configured). Returns 200 quickly; processing is
+    idempotent by payment reference. Unknown events are logged and ignored."""
+    raw = await request.body()
+    if not paystack_mod.is_configured() or not paystack_mod.config()["webhook_secret"]:
+        return JSONResponse({"ok": False, "error": "Webhook secret is not configured."}, status_code=401)
+    if not paystack_mod.verify_webhook(raw, request.headers):
+        return JSONResponse({"ok": False, "error": "Invalid webhook signature."}, status_code=401)
+    try:
+        event = json.loads(raw.decode() or "{}")
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "Invalid JSON."}, status_code=400)
+    event_type = event.get("event")
+    data = event.get("data") or {}
+    conn = db()
+    try:
+        if event_type == "charge.success":
+            reference = data.get("reference")
+            cust_email = (data.get("customer") or {}).get("email") or ""
+            row = conn.execute("SELECT * FROM payments WHERE reference=?", (reference,)).fetchone()
+            if row and row["status"] == "success":
+                return JSONResponse({"ok": True, "note": "Duplicate delivery ignored."})
+            user_row = None
+            if cust_email:
+                user_row = conn.execute("SELECT * FROM users WHERE email=?", (cust_email.lower(),)).fetchone()
+            if row:
+                user_row = conn.execute("SELECT * FROM users WHERE id=?", (row["user_id"],)).fetchone()
+            if not user_row:
+                return JSONResponse({"ok": True, "note": "Unknown customer, ignored."})
+            # Re-verify with Paystack before any plan change.
+            try:
+                out = paystack_mod.verify_transaction(reference)
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": f"Verification failed: {e}"}, status_code=502)
+            vdata = out.get("data") or {}
+            v_email = ((vdata.get("customer") or {}).get("email") or "").lower()
+            if not (out.get("status") is True and vdata.get("status") == "success"
+                    and vdata.get("amount") == paystack_mod.AMOUNT_MINOR
+                    and vdata.get("currency") == paystack_mod.CURRENCY
+                    and (not v_email or v_email == user_row["email"].lower())):
+                _record_payment(conn, user_row["id"], reference, vdata.get("amount") or paystack_mod.AMOUNT_MINOR,
+                                vdata.get("currency") or paystack_mod.CURRENCY, "failed",
+                                paystack_transaction_id=vdata.get("id"), event=event_type)
+                return JSONResponse({"ok": True, "note": "Verification did not confirm USD $27 success; no plan change."})
+            sub = vdata.get("subscription") or data.get("subscription") or {}
+            _record_payment(conn, user_row["id"], reference, vdata["amount"], vdata["currency"], "success",
+                            paystack_transaction_id=vdata.get("id"),
+                            authorization_code=(vdata.get("authorization") or {}).get("authorization_code"),
+                            subscription_code=sub.get("subscription_code"), event=event_type)
+            _activate_pro(conn, user_row["id"], subscription_code=sub.get("subscription_code"),
+                          period_end=sub.get("next_payment_date"),
+                          email_token=sub.get("email_token"))
+            return JSONResponse({"ok": True, "plan": "pro"})
+        if event_type == "subscription.create":
+            code = data.get("subscription_code") or data.get("code")
+            cust_email = (data.get("customer") or {}).get("email") or ""
+            user_row = conn.execute("SELECT * FROM users WHERE email=?", (cust_email.lower(),)).fetchone() if cust_email else None
+            if not user_row or not code:
+                return JSONResponse({"ok": True, "note": "Unknown customer or code, ignored."})
+            # Never grant Pro on the webhook payload alone: fetch the
+            # subscription from Paystack and check amount, currency and
+            # status. A forged or wrong-plan subscription.create must not
+            # activate Pro; it is recorded as pending instead.
+            try:
+                fetched = paystack_mod.fetch_subscription(code)
+            except Exception as e:
+                return JSONResponse({"ok": False, "error": f"Subscription fetch failed: {e}"}, status_code=502)
+            fdata = fetched.get("data") or {}
+            fplan = fdata.get("plan") or {}
+            f_ok = (fetched.get("status") is True and fdata.get("status") == "active"
+                    and fdata.get("amount") == paystack_mod.AMOUNT_MINOR
+                    and fdata.get("currency") == paystack_mod.CURRENCY)
+            if not f_ok:
+                now = datetime.now().isoformat()
+                conn.execute(
+                    "INSERT OR IGNORE INTO subscriptions (user_id, paystack_subscription_code, plan_code, status,"
+                    " amount_minor, currency, created, updated) VALUES (?,?,?,?,?,?,?,?)",
+                    (user_row["id"], code, (fplan.get("plan_code") or (data.get("plan") or {}).get("plan_code")),
+                     "pending", fdata.get("amount") or paystack_mod.AMOUNT_MINOR,
+                     fdata.get("currency") or paystack_mod.CURRENCY, now, now))
+                conn.commit()
+                return JSONResponse({"ok": True, "note": "Subscription did not verify as an active USD $27 plan; recorded as pending, no plan change."})
+            _activate_pro(conn, user_row["id"], subscription_code=code,
+                          period_end=fdata.get("next_payment_date") or data.get("next_payment_date"),
+                          plan_code=fplan.get("plan_code") or (data.get("plan") or {}).get("plan_code"),
+                          email_token=fdata.get("email_token") or data.get("email_token"))
+            return JSONResponse({"ok": True, "plan": "pro"})
+        if event_type == "subscription.disable":
+            code = data.get("subscription_code") or data.get("code")
+            row = conn.execute("SELECT * FROM subscriptions WHERE paystack_subscription_code=?", (code,)).fetchone() if code else None
+            if row:
+                now = datetime.now().isoformat()
+                conn.execute("UPDATE subscriptions SET status='disabled', updated=? WHERE id=?", (now, row["id"]))
+                active = _active_subscription(conn, row["user_id"])
+                if not active:
+                    conn.execute("UPDATE users SET plan='free' WHERE id=?", (row["user_id"],))
+                conn.commit()
+            return JSONResponse({"ok": True})
+        if event_type in ("invoice.payment_failed", "charge.failed"):
+            reference = data.get("reference")
+            if reference:
+                row = conn.execute("SELECT * FROM payments WHERE reference=?", (reference,)).fetchone()
+                if row:
+                    _record_payment(conn, row["user_id"], reference,
+                                    data.get("amount") or row["amount_minor"],
+                                    data.get("currency") or row["currency"], "failed",
+                                    event=event_type)
+            return JSONResponse({"ok": True, "note": "Failed payment recorded; an active paid period is not downgraded by a failed payment."})
+        if event_type == "subscription.not_renew":
+            code = data.get("subscription_code") or data.get("code")
+            if code:
+                now = datetime.now().isoformat()
+                conn.execute("UPDATE subscriptions SET status='non_renewing', updated=? WHERE paystack_subscription_code=?",
+                             (now, code))
+                conn.commit()
+            return JSONResponse({"ok": True})
+        return JSONResponse({"ok": True, "note": f"Unknown event {event_type!r} recorded, no plan change."})
+    finally:
+        conn.close()
+
+
+@app.get("/api/subscription/status")
+def api_subscription_status(user=Depends(get_current_user)):
+    conn = db()
+    sub = _subscription_response(conn, user["id"])
+    conn.close()
+    return {"plan": plan_state(user)["plan"], "subscription": sub,
+            "paystack_configured": paystack_mod.is_configured(),
+            "price": PRO_PRICE, "currency": paystack_mod.CURRENCY,
+            "amount_minor": paystack_mod.AMOUNT_MINOR}
+
+
+@app.post("/api/subscription/paystack/cancel")
+def api_paystack_cancel(user=Depends(get_current_user)):
+    """Cancel the active Paystack subscription. Calls Paystack's disable
+    endpoint, then marks the local subscription disabled and the plan free."""
+    if not paystack_mod.is_configured():
+        return _paystack_501()
+    conn = db()
+    sub = _active_subscription(conn, user["id"])
+    if not sub:
+        conn.close()
+        raise HTTPException(404, "No active subscription to cancel.")
+    token = sub.get("email_token") or ""
+    if not token:
+        # The email_token is required by Paystack's disable endpoint. It is
+        # stored at activation; if an older subscription never stored it,
+        # fetch it from Paystack now instead of guessing another token.
+        try:
+            fetched = paystack_mod.fetch_subscription(sub["paystack_subscription_code"])
+            token = ((fetched.get("data") or {}).get("email_token") or "")
+            if token:
+                conn.execute("UPDATE subscriptions SET email_token=? WHERE id=?", (token, sub["id"]))
+                conn.commit()
+        except Exception:
+            token = ""
+    if not token and not paystack_mod._test_mode():
+        conn.close()
+        raise HTTPException(502, "Paystack email token for this subscription was not stored. "
+                                 "Fetch the subscription in the Paystack dashboard to get its email token, "
+                                 "then try again.")
+    try:
+        out = paystack_mod.disable_subscription(sub["paystack_subscription_code"], token)
+    except Exception as e:
+        conn.close()
+        raise HTTPException(502, f"Paystack cancel failed: {e}")
+    if not out.get("status"):
+        conn.close()
+        raise HTTPException(502, f"Paystack cancel failed: {out.get('message') or out}")
+    now = datetime.now().isoformat()
+    conn.execute("UPDATE subscriptions SET status='disabled', updated=? WHERE id=?", (now, sub["id"]))
+    conn.execute("UPDATE users SET plan='free' WHERE id=?", (user["id"],))
+    conn.commit()
+    conn.close()
+    return {"ok": True, "plan": "free", "subscription": {"status": "disabled"},
+            "note": "Subscription cancelled on Paystack. Your plan is now free; your leads and data are kept."}
+
+
+@app.get("/api/integrations/paystack/setup-info")
+def api_paystack_setup_info(user=Depends(get_current_user)):
+    base = paystack_mod.config()["public_url"]
+    return {"id": "paystack", "name": "Paystack", "configured": paystack_mod.is_configured(),
+            "price": PRO_PRICE, "currency": paystack_mod.CURRENCY,
+            "amount_minor": paystack_mod.AMOUNT_MINOR,
+            "amount_note": "USD $27.00 = 2700 cents. NOT NGN 27,000 and NOT NGN 2,700,000.",
+            "plan_to_create": {"name": paystack_mod.PLAN_NAME, "amount": paystack_mod.AMOUNT_MINOR,
+                               "currency": paystack_mod.CURRENCY, "interval": "monthly"},
+            "webhook_url": (base + "/api/subscription/paystack/webhook") if base else "/api/subscription/paystack/webhook",
+            "callback_url": (base + "/api/subscription/paystack/callback") if base else "/api/subscription/paystack/callback",
+            "env_vars": ["WAP_PAYSTACK_SECRET_KEY", "WAP_PAYSTACK_PLAN_CODE",
+                         "WAP_PAYSTACK_WEBHOOK_SECRET", "WAP_PUBLIC_URL"],
+            "usd_warning": "USD charging and USD settlement must be enabled on the Paystack "
+                           "account in the Paystack dashboard. If USD is not enabled, Paystack "
+                           "will reject USD transactions. USD settlement in Nigeria is a public "
+                           "pilot and needs a Zenith Bank USD domiciliary account; without it, "
+                           "USD charges settle in naira. The owner must confirm this in the "
+                           "Paystack dashboard; the app cannot enable it.",
+            "setup_needed": paystack_mod.setup_steps(base or None),
+            "note": "No secrets are in this response. Set them as server environment variables only."}
 
 # ---------------------------------------------------------------- leads
 @app.get("/api/leads")
@@ -1878,7 +2292,9 @@ def api_keys(user=Depends(get_current_user)):
 
 @app.post("/api/keys")
 def api_create_key(body: KeyIn, user=Depends(get_current_user)):
-    secret = f"sk_live_{secrets.token_hex(12)}"
+    # App-internal key only. Never prefix it sk_live_/sk_test_: that looks
+    # like a real Stripe/Paystack live key and trips secret scanners.
+    secret = f"wap_{secrets.token_hex(24)}"
     h = hashlib.sha256(secret.encode()).hexdigest()
     conn = db()
     cur = conn.execute(
